@@ -7,21 +7,32 @@ import os
 import stat
 import time
 import urllib.error
+from collections import namedtuple
 
 import pytest
 
 from syscon_tts import download as download_mod
+from syscon_tts import hashing as hashing_mod
 from syscon_tts.config import default_manifest_path
 from syscon_tts.download import (
+    FREE_SPACE_RESERVE_BYTES,
     DownloadError,
+    DownloadQueue,
+    InsufficientDiskSpaceError,
     IntegrityError,
     LicenseReviewRequired,
     _fetch,
+    check_free_space,
     download_voice,
     download_voices,
     verify_voice,
 )
 from syscon_tts.voices import UnknownVoiceError, VoiceProfile, VoiceRegistry
+
+#: The shape of ``shutil.disk_usage``'s answer.
+DiskUsage = namedtuple("DiskUsage", "total used free")
+
+MEGABYTE = 1024 * 1024
 
 
 @pytest.fixture
@@ -38,8 +49,15 @@ def fetched(monkeypatch):
 
 
 @pytest.fixture
-def registry(tmp_path):
-    return VoiceRegistry.from_manifest(default_manifest_path(), tmp_path / "voices")
+def plenty_of_disk(monkeypatch):
+    """A filesystem with far more than the reserve free."""
+    usage = DiskUsage(10**13, 0, 10**13)
+    monkeypatch.setattr(download_mod.shutil, "disk_usage", lambda path: usage)
+
+
+@pytest.fixture
+def registry(fixture_catalogue, tmp_path, plenty_of_disk):
+    return VoiceRegistry.from_manifest(fixture_catalogue, tmp_path / "voices")
 
 
 def test_bulk_download_skips_voices_needing_license_review(registry, fetched, tmp_path):
@@ -86,13 +104,12 @@ def test_unknown_language_is_an_error(registry, fetched, tmp_path):
 
 
 @pytest.fixture
-def registry_with_held_ald(tmp_path):
-    """The shipped catalogue, but with es_mx_ald held as it was before 2026-10-16.
+def registry_with_held_ald(fixture_catalogue, tmp_path, plenty_of_disk):
+    """The fixture catalogue, but with es_mx_ald held.
 
-    Keeps the held-native-voice fallback covered now that no shipped locale
-    has both a held native voice and a cleared relative.
+    Keeps the held-native-voice fallback covered: a held native voice beside a cleared relative.
     """
-    manifest = json.loads(default_manifest_path().read_text(encoding="utf-8"))
+    manifest = json.loads(fixture_catalogue.read_text(encoding="utf-8"))
     for entry in manifest["voices"]:
         if entry["id"] == "es_mx_ald":
             entry["license_review_required"] = True
@@ -148,7 +165,9 @@ def test_unknown_voice_id_raises_before_any_download(registry, fetched, tmp_path
     assert fetched == []
 
 
-def test_discovered_voices_do_not_break_a_bulk_download(tmp_path, fetched):
+def test_discovered_voices_do_not_break_a_bulk_download(
+    tmp_path, fetched, fixture_catalogue, plenty_of_disk
+):
     # A site-supplied model has no download URL. Before, that raised and took
     # the whole provisioning run with it.
     voices_dir = tmp_path / "voices"
@@ -157,7 +176,7 @@ def test_discovered_voices_do_not_break_a_bulk_download(tmp_path, fetched):
     (voices_dir / "en_US-site-medium.onnx.json").write_text(
         json.dumps({"language": {"code": "en_US"}}), encoding="utf-8"
     )
-    registry = VoiceRegistry.from_manifest(default_manifest_path(), voices_dir)
+    registry = VoiceRegistry.from_manifest(fixture_catalogue, voices_dir)
 
     notes = []
     download_voices(registry, voices_dir, on_progress=notes.append)
@@ -170,10 +189,11 @@ def test_discovered_voices_do_not_break_a_bulk_download(tmp_path, fetched):
 # -- integrity pins --------------------------------------------------------
 
 
-def test_every_catalogued_asset_is_pinned(registry):
+def test_every_catalogued_asset_is_pinned(tmp_path):
     # A URL on 'main' is a moving target: an upstream re-upload would change
     # how a voice id sounds on every newly provisioned site.
-    for profile in registry.all():
+    bundled_registry = VoiceRegistry.from_manifest(default_manifest_path(), tmp_path)
+    for profile in bundled_registry.all():
         for url in (profile.model_url, profile.config_url):
             assert "/resolve/main/" not in url, url
             assert "/resolve/" in url, url
@@ -217,6 +237,19 @@ def test_fetch_writes_the_file_atomically(serve, tmp_path):
     assert _fetch("https://x/m.onnx", dest, sha256=sha(b"model bytes")) == 11
     assert dest.read_bytes() == b"model bytes"
     assert list(dest.parent.glob("*.part")) == []
+
+
+def test_a_fetched_file_is_never_hashed_again(serve, tmp_path, monkeypatch):
+    # The download already hashed every byte; the next install check must not read it again.
+    serve["payload"] = b"model bytes"
+    dest = tmp_path / "voices" / "m.onnx"
+    _fetch("https://x/m.onnx", dest, sha256=sha(b"model bytes"))
+
+    def hashed_again(path):
+        raise AssertionError(f"{path} was hashed again")
+
+    monkeypatch.setattr(hashing_mod, "file_sha256", hashed_again)
+    assert hashing_mod.cached_file_sha256(dest) == sha(b"model bytes")
 
 
 @pytest.mark.skipif(os.name != "posix", reason="file modes are POSIX-only")
@@ -277,6 +310,44 @@ def test_fetch_wraps_an_incomplete_read(serve, tmp_path):
     with pytest.raises(DownloadError):
         _fetch("https://x/m.onnx", tmp_path / "m.onnx")
     assert list(tmp_path.iterdir()) == []
+
+
+class CountedResponse:
+    """A response handing out ``chunks`` one read at a time, counting the reads."""
+
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+        self.reads = 0
+
+    def read(self, size=-1):
+        self.reads += 1
+        return self.chunks.pop(0) if self.chunks else b""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+
+def test_a_download_larger_than_the_catalogue_records_is_stopped(tmp_path, monkeypatch):
+    # A wrong or hostile server cannot fill the disk: the recorded size bounds every file.
+    model_response = CountedResponse([b"x" * 600] * 5)
+    responses = {"https://x/v.onnx": model_response, "https://x/v.onnx.json": FakeResponse(b"{}")}
+    monkeypatch.setattr(
+        download_mod.urllib.request, "urlopen", lambda url, timeout=None: responses[url]
+    )
+    profile = VoiceProfile(
+        id="v", name="v", language="en_US", gender="unspecified",
+        model="v.onnx", config="v.onnx.json",
+        model_url="https://x/v.onnx", config_url="https://x/v.onnx.json",
+        model_size_bytes=1000, config_size_bytes=2,
+    )
+    voices_dir = tmp_path / "voices"
+    with pytest.raises(DownloadError, match="more than the 1000 bytes the catalogue records"):
+        download_voice(profile, voices_dir)
+    assert model_response.reads == 2
+    assert list(voices_dir.iterdir()) == []
 
 
 def test_verify_voice_reports_an_unreadable_model_instead_of_crashing(
@@ -380,6 +451,157 @@ def test_download_sweeps_partial_files_from_an_interrupted_run(
     assert not any(path.exists() for path in stale)
     assert live.exists() and model.exists()
     assert any("removed 2 partial download" in note for note in notes)
+
+
+def test_checksum_mismatch_leaves_no_file(serve, tmp_path):
+    # A changed or tampered upstream file must never appear where the engine loads models.
+    voices_dir = tmp_path / "voices"
+    serve["payload"] = b"not the pinned model"
+    with pytest.raises(IntegrityError):
+        download_voice(make_profile(), voices_dir)
+    assert list(voices_dir.iterdir()) == []
+
+
+def test_held_voice_is_refused(registry, fetched, tmp_path):
+    with pytest.raises(LicenseReviewRequired, match="--accept-license"):
+        download_voices(registry, tmp_path, voice_ids=["en_us_kristin", "zh_cn_huayan"])
+    assert fetched == []
+
+
+def test_download_voice_refetches_a_present_file_whose_hash_differs(serve, tmp_path):
+    # The voice was re-pinned under the same file name (the lessac-lineage
+    # es_mx_ald): the old file must not be kept as if it were the new one.
+    (tmp_path / "v.onnx").write_bytes(b"old lessac model")
+    (tmp_path / "v.onnx.json").write_bytes(b"{}")
+    serve["payload"] = b"model"
+    results = download_voice(make_profile(), tmp_path)
+    assert [r.skipped for r in results] == [False, True]
+    assert (tmp_path / "v.onnx").read_bytes() == b"model"
+    assert serve["urls"] == ["https://x/v.onnx"]
+
+
+def _sized_profile(voice_id, model, size_in_bytes):
+    return VoiceProfile(
+        id=voice_id, name=voice_id, language="en_US", gender="unspecified",
+        model=model, config=f"{model}.json", model_sha256="a" * 64, config_sha256="b" * 64,
+        model_size_bytes=size_in_bytes, config_size_bytes=0,
+    )
+
+
+def test_download_refused_below_2_gb_free(serve, tmp_path, monkeypatch):
+    voices_dir = tmp_path / "voices"
+    free_bytes = FREE_SPACE_RESERVE_BYTES + 50 * MEGABYTE
+    usage = DiskUsage(10**12, 0, free_bytes)
+    monkeypatch.setattr(download_mod.shutil, "disk_usage", lambda path: usage)
+    manifest = tmp_path / "voices.json"
+    entry = {
+        "id": "big", "name": "Big", "language": "en_US", "model": "big.onnx",
+        "config": "big.onnx.json", "model_url": "https://x/big.onnx",
+        "config_url": "https://x/big.onnx.json", "model_sha256": "a" * 64,
+        "config_sha256": "b" * 64, "model_size_bytes": 60 * MEGABYTE, "config_size_bytes": 5000,
+        "license": "CC0",
+    }
+    manifest.write_text(json.dumps({"voices": [entry]}), encoding="utf-8")
+    registry = VoiceRegistry.from_manifest(manifest, voices_dir)
+
+    with pytest.raises(InsufficientDiskSpaceError) as excinfo:
+        download_voices(registry, voices_dir, voice_ids=["big"])
+
+    assert str(excinfo.value) == (
+        "Not enough disk space to download big: 61 MB is needed, 2098 MB is free, "
+        "and 2048 MB must stay free."
+    )
+    assert serve["urls"] == []
+    assert not voices_dir.exists() or list(voices_dir.iterdir()) == []
+
+
+def test_free_space_counts_a_shared_model_once(tmp_path, monkeypatch):
+    # Every libritts-high speaker is its own voice, but they share one model file.
+    free_bytes = FREE_SPACE_RESERVE_BYTES + 150 * MEGABYTE
+    usage = DiskUsage(10**12, 0, free_bytes)
+    monkeypatch.setattr(download_mod.shutil, "disk_usage", lambda path: usage)
+    speakers = [_sized_profile(f"s{index}", "shared.onnx", 137 * MEGABYTE) for index in range(3)]
+    check_free_space(speakers, tmp_path)
+
+
+def test_free_space_ignores_files_already_installed(tmp_path, monkeypatch):
+    model_bytes = b"installed model"
+    (tmp_path / "m.onnx").write_bytes(model_bytes)
+    (tmp_path / "m.onnx.json").write_bytes(b"{}")
+    profile = VoiceProfile(
+        id="m", name="m", language="en_US", gender="unspecified", model="m.onnx",
+        config="m.onnx.json", model_sha256=sha(model_bytes), config_sha256=sha(b"{}"),
+        model_size_bytes=500 * MEGABYTE, config_size_bytes=2,
+    )
+    usage = DiskUsage(10**12, 0, FREE_SPACE_RESERVE_BYTES)
+    monkeypatch.setattr(download_mod.shutil, "disk_usage", lambda path: usage)
+    check_free_space([profile], tmp_path)
+
+
+def test_free_space_counts_downloads_already_queued(tmp_path, monkeypatch):
+    # Two requests that each fit alone must not both pass the pre-check.
+    usage = DiskUsage(10**12, 0, FREE_SPACE_RESERVE_BYTES + 100 * MEGABYTE)
+    monkeypatch.setattr(download_mod.shutil, "disk_usage", lambda path: usage)
+    queued = _sized_profile("a", "a.onnx", 60 * MEGABYTE)
+    requested = _sized_profile("b", "b.onnx", 60 * MEGABYTE)
+    check_free_space([requested], tmp_path)
+    with pytest.raises(InsufficientDiskSpaceError, match="Not enough disk space to download b: "):
+        check_free_space([requested], tmp_path, pending_profiles=[queued])
+
+
+def test_a_queued_download_that_would_break_the_reserve_fails(tmp_path, monkeypatch):
+    # The reserve is checked again just before each queued download, as the
+    # downloads before it use up the space.
+    downloaded = []
+
+    def fake_download_voice(profile, voices_dir, force=False, on_progress=None):
+        downloaded.append(profile.id)
+        return []
+
+    def shrinking_disk_usage(path):
+        used_bytes = 60 * MEGABYTE * len(downloaded)
+        return DiskUsage(10**12, used_bytes, FREE_SPACE_RESERVE_BYTES + 100 * MEGABYTE - used_bytes)
+
+    monkeypatch.setattr(download_mod, "download_voice", fake_download_voice)
+    monkeypatch.setattr(download_mod.shutil, "disk_usage", shrinking_disk_usage)
+    queue = DownloadQueue(tmp_path)
+    queue.submit([
+        _sized_profile("a", "a.onnx", 60 * MEGABYTE),
+        _sized_profile("b", "b.onnx", 60 * MEGABYTE),
+    ])
+    assert queue.wait_until_idle(5)
+
+    assert downloaded == ["a"]
+    assert queue.status("b", is_installed=False) == (
+        "failed",
+        "Not enough disk space to download b: 60 MB is needed, 2088 MB is free, "
+        "and 2048 MB must stay free.",
+    )
+
+
+def test_the_download_queue_sweeps_partial_files_before_each_download(tmp_path, monkeypatch):
+    # The service runs for months; a download killed mid-file must not leave its
+    # partial model behind until the next restart.
+    swept_before = []
+
+    def fake_download_voice(profile, voices_dir, force=False, on_progress=None):
+        swept_before.append(not orphan.exists())
+        orphan.write_bytes(b"half of the next model")
+        os.utime(orphan, (time.time() - 2 * 3600, time.time() - 2 * 3600))
+        return []
+
+    monkeypatch.setattr(download_mod, "download_voice", fake_download_voice)
+    monkeypatch.setattr(
+        download_mod.shutil, "disk_usage", lambda path: DiskUsage(10**13, 0, 10**13)
+    )
+    orphan = _orphan(tmp_path, ".syscon-tts-killed.part", 2 * 3600)
+    queue = DownloadQueue(tmp_path)
+    queue.submit([
+        _sized_profile("a", "a.onnx", MEGABYTE),
+        _sized_profile("b", "b.onnx", MEGABYTE),
+    ])
+    assert queue.wait_until_idle(5)
+    assert swept_before == [True, True]
 
 
 def test_fetch_uses_the_sweepable_temp_name(serve, tmp_path, monkeypatch):

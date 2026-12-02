@@ -33,16 +33,15 @@ Paste the table from `syscon-tts benchmark`, or fill in per voice:
 
 | Voice | Cold load (s) | Mem (MB) | Short RTF | Med RTF | Long RTF | Long latency (s) |
 |-------|---------------|----------|-----------|---------|----------|------------------|
+| en_us_libritts_high_p1422 |  |  |  |  |  |  |
 | en_us_kristin |  |  |  |  |  |  |
-| en_us_john |  |  |  |  |  |  |
+| en_gb_cori_high |  |  |  |  |  |  |
 | es_mx_ald |  |  |  |  |  |  |
 | es_es_davefx |  |  |  |  |  |  |
-| zh_cn_huayan |  |  |  |  |  |  |
-| fr_fr_siwis |  |  |  |  |  |  |
-| de_de_thorsten |  |  |  |  |  |  |
+| zh_cn_chaowen_medium |  |  |  |  |  |  |
 
 > **RTF** = synthesis_time ÷ audio_seconds. Lower is better; `< 1.0` = faster
-> than real-time. See [DEPLOY.md §7](../DEPLOY.md#7-tuning-for-the-apu-cpu).
+> than real-time. See [DEPLOY.md](../DEPLOY.md#tuning-for-the-apu-cpu).
 
 ## Assessment
 
@@ -52,4 +51,4 @@ Paste the table from `syscon-tts benchmark`, or fill in per voice:
 - **Chosen thread cap:** <default / N — and how the rest of the APU behaved during synthesis>
 - **Voices to preload at startup:** <list, if first-hit cold-load latency matters>
 - **Peak memory budget:** <sum of MEM for voices kept loaded × worker count>
-- **Follow-up actions:** <e.g. "drop de_de_thorsten to low", "set SYSCON_TTS_THREADS=2">
+- **Follow-up actions:** <e.g. "use en_gb_cori_medium instead of high", "set SYSCON_TTS_THREADS=2">

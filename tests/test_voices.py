@@ -1,19 +1,36 @@
+import hashlib
 import json
 import os
+import re
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
+from syscon_tts import hashing
 from syscon_tts.config import DEFAULT_VOICE, default_manifest_path
 from syscon_tts.voices import (
-    PERMISSIVE_LICENSES,
+    JENNY_DIOCO_LICENSE,
     UnknownVoiceError,
     VoiceError,
     VoiceProfile,
     VoiceRegistry,
-    license_key,
+    chinese_support_problem,
+    is_license_allowed,
     normalize_language,
     quality_from_model_name,
+)
+
+#: The piper-voices commits the 1.0.0 catalogue pins: the voices offered before
+#: 1.0.0 and cori, and the 2026 retrains the voice review used.
+CATALOGUE_COMMITS = (
+    "c10ece1aade47bb51c153c893d14e5bf8e5b7117",
+    "4a409e3cbfd0a189930b38f127a38e107677e8ac",
+)
+
+#: Lineages a catalogued voice must never have.
+REFUSED_LINEAGE_PATTERN = re.compile(
+    r"lessac|libritts[-_ ]?r\b|\bryan\b|xiao[_ ]?ya", re.IGNORECASE
 )
 
 
@@ -92,18 +109,15 @@ def test_bundled_manifest_ids_are_stable_and_well_formed():
     # Ids are stored in the APU's settings table. Renaming one silently breaks
     # every site already using it, so once the APU ships, ids may only be added
     # to. (es_mx_ald_x_low was withdrawn in 0.0.3, before any APU stored it.)
-    released = {
-        "en_us_kristin",
-        "en_us_john",
-        "es_mx_ald",
-        "es_es_davefx",
-        "zh_cn_huayan",
-        "fr_fr_siwis",
-        "de_de_thorsten",
-    }
+    # Retired in 1.0.0, being lessac lineage: fr_fr_siwis and de_de_thorsten,
+    # which the APU never offered, and the held zh_cn_huayan, which chaowen
+    # replaces. A stored retired id falls back to its language's default voice.
+    released = {"en_us_kristin", "en_us_john", "es_mx_ald", "es_es_davefx", "es_es_carlfm"}
+    retired = {"zh_cn_huayan", "fr_fr_siwis", "de_de_thorsten"}
     reg = VoiceRegistry.from_manifest(default_manifest_path(), Path("."))
     ids = {p.id for p in reg.all()}
     assert released <= ids, f"released ids removed: {released - ids}"
+    assert not retired & ids
     for voice_id in ids:
         assert voice_id.replace("_", "").isalnum() and voice_id.islower(), voice_id
 
@@ -124,7 +138,115 @@ def test_license_review_voices_explain_themselves():
                 f"{profile.id} needs a license review but says nothing about why"
             )
         else:
-            assert license_key(profile.license) in PERMISSIVE_LICENSES
+            assert is_license_allowed(profile.license), profile.id
+
+
+def _bundled_catalogue():
+    """The bundled catalogue's raw entries and its registry."""
+    raw = json.loads(default_manifest_path().read_text(encoding="utf-8"))
+    return raw["voices"], VoiceRegistry.from_manifest(default_manifest_path(), Path("."))
+
+
+def test_bundled_catalogue_integrity():
+    entries, registry = _bundled_catalogue()
+    for entry in entries:
+        profile = registry.get(entry["id"])
+        assert entry["model_size_bytes"] > 0 and entry["config_size_bytes"] > 0, profile.id
+        assert len(profile.model_sha256) == 64 and len(profile.config_sha256) == 64, profile.id
+        assert entry["review_status"] in ("approved", "unverified"), profile.id
+        assert is_license_allowed(profile.license), profile.id
+        assert not profile.requires_license_review, profile.id
+        assert profile.credit, profile.id
+        assert not REFUSED_LINEAGE_PATTERN.search(profile.lineage), profile.id
+        is_pinned_to_a_reviewed_commit = any(
+            f"/resolve/{commit}/" in profile.model_url for commit in CATALOGUE_COMMITS
+        )
+        assert is_pinned_to_a_reviewed_commit, profile.id
+    defaults_per_language = Counter(
+        profile.language for profile in registry.all() if profile.is_language_default
+    )
+    languages = {profile.language for profile in registry.all()}
+    assert defaults_per_language == Counter({language: 1 for language in languages})
+    for profile in registry.all():
+        if profile.is_language_default:
+            assert profile.is_shown_by_default, profile.id
+
+
+def test_bundled_catalogue_holds_the_first_review_pass():
+    # The 40 libritts-high speakers approved in the first review pass, 10 shown
+    # by default; every other voice not yet reviewed.
+    _, registry = _bundled_catalogue()
+    libritts = [p for p in registry.all() if p.model == "en_US-libritts-high.onnx"]
+    others = [p for p in registry.all() if p.model != "en_US-libritts-high.onnx"]
+    assert len(libritts) == 40
+    assert all(p.review_status == "approved" for p in libritts)
+    assert sum(p.is_shown_by_default for p in libritts) == 10
+    assert len({p.speaker_id for p in libritts}) == 40
+    for profile in libritts:
+        assert re.fullmatch(r"en_us_libritts_high_p\d+", profile.id), profile.id
+    assert all(p.review_status == "unverified" for p in others)
+    assert all(p.is_shown_by_default for p in others)
+    assert {p.id for p in others} == {
+        "en_us_kristin", "en_us_john", "en_us_norman_medium", "en_us_bryce_medium",
+        "en_us_ljspeech_medium", "en_us_ljspeech_high", "en_gb_cori_medium", "en_gb_cori_high",
+        "en_us_hifi_tts_92_medium", "en_us_kathleen_medium", "en_us_joe_medium",
+        "en_us_mike_medium", "en_gb_alba_medium", "en_gb_jenny_dioco_medium",
+        "es_es_sharvard_medium_m", "es_es_sharvard_medium_f", "es_es_davefx", "es_mx_ald",
+        "es_es_carlfm", "zh_cn_chaowen_medium",
+    }
+
+
+def test_bundled_catalogue_language_defaults():
+    _, registry = _bundled_catalogue()
+    defaults = {p.language: p.id for p in registry.all() if p.is_language_default}
+    assert defaults == {
+        "en_US": "en_us_libritts_high_p1422",
+        "en_GB": "en_gb_cori_high",
+        "es_ES": "es_es_davefx",
+        "es_MX": "es_mx_ald",
+        "zh_CN": "zh_cn_chaowen_medium",
+    }
+    assert DEFAULT_VOICE == defaults["en_US"]
+
+
+def test_no_two_catalogue_voices_share_a_display_name():
+    # /voices has no quality field, so a name is all a site has to tell voices apart.
+    _, registry = _bundled_catalogue()
+    names = Counter(profile.name for profile in registry.all())
+    assert [name for name, count in names.items() if count > 1] == []
+
+
+def test_documented_voice_ids_are_catalogued():
+    # HTTP_API.md is PlantStar's contract; an example naming a voice the
+    # catalogue does not have misleads whoever programs against it.
+    import syscon_tts.config as config_module
+
+    _, registry = _bundled_catalogue()
+    catalogued_ids = {profile.id for profile in registry.all()}
+    http_api = (Path(__file__).resolve().parents[1] / "docs" / "HTTP_API.md").read_text(
+        encoding="utf-8"
+    )
+    for text in (http_api, config_module.parse_default_voices.__doc__):
+        documented_ids = set(re.findall(r"\b(?:en|es|zh)_[a-z]{2}_[a-z0-9_]+\b", text))
+        assert documented_ids <= catalogued_ids, documented_ids - catalogued_ids
+
+
+def test_bundled_catalogue_credits_and_licenses():
+    _, registry = _bundled_catalogue()
+    jenny = registry.get("en_gb_jenny_dioco_medium")
+    assert "Jenny (Dioco)" in jenny.name
+    assert jenny.license == JENNY_DIOCO_LICENSE
+    assert "Jenny (Dioco)" in jenny.credit
+    assert registry.get("es_es_sharvard_medium_m").license == "CC BY 3.0"
+    for profile in registry.all():
+        is_hifi_tts_based = "hifi_tts_92" in profile.lineage
+        if is_hifi_tts_based:
+            assert "Hi-Fi Multi-Speaker English TTS Dataset" in profile.credit, profile.id
+    hifi_tts_based_ids = {p.id for p in registry.all() if "hifi_tts_92" in p.lineage}
+    assert hifi_tts_based_ids == {
+        "en_us_kathleen_medium", "en_gb_alba_medium", "en_gb_jenny_dioco_medium",
+        "es_es_sharvard_medium_m", "es_es_sharvard_medium_f", "zh_cn_chaowen_medium",
+    }
 
 
 # -- language handling -----------------------------------------------------
@@ -180,48 +302,21 @@ def test_for_language_prefers_the_exact_locale(tmp_path):
     assert any(p.language == "es_ES" for p in matches)
 
 
-#: Every catalogued voice fine-tuned from en_US-lessac, verified against its
-#: MODEL_CARD at the pinned commit. The lineage was cleared on 2026-10-16, so
-#: these ship cleared -- except huayan, whose dataset license is Unknown. See
-#: voices.json _review_lessac.
-_LESSAC_FAMILY = ("es_mx_ald", "es_es_davefx", "fr_fr_siwis", "de_de_thorsten", "zh_cn_huayan")
-
-
-def test_lessac_family_is_cleared_explicitly_except_huayan():
-    # The clearance is recorded as an explicit license_review_required: false,
-    # not by deleting the field, so the decision is visible in the manifest and
-    # reversible in one place. Huayan keeps its hold: clearing the lineage does
-    # nothing about its Unknown dataset license.
+def test_re_pinned_voices_moved_to_their_clean_retrains():
+    # es_mx_ald and es_es_davefx keep their ids; their lessac-lineage files are
+    # no longer offered, so the catalogue points at the 2026 rdh retrains.
     reg = VoiceRegistry.from_manifest(default_manifest_path(), Path("."))
-    for voice_id in _LESSAC_FAMILY:
+    for voice_id in ("es_mx_ald", "es_es_davefx"):
         profile = reg.get(voice_id)
-        assert "lessac" in profile.lineage.lower(), voice_id
-        if voice_id == "zh_cn_huayan":
-            assert profile.requires_license_review
-            assert license_key(profile.license) not in PERMISSIVE_LICENSES
-        else:
-            assert profile.license_review_required is False, voice_id
-            assert not profile.requires_license_review, voice_id
-
-
-def test_only_known_clean_voices_ship_cleared():
-    # The allow-list of voices that may reach a customer without legal sign-off.
-    # A new catalogue entry that is not demonstrably clean must be added here
-    # deliberately, not slip through: this test fails until someone does.
-    reg = VoiceRegistry.from_manifest(default_manifest_path(), Path("."))
-    cleared = {v.id for v in reg.all() if not v.requires_license_review}
-    assert cleared == {
-        "en_us_kristin", "en_us_john", "es_es_carlfm",
-        # lessac lineage, cleared 2026-10-16
-        "es_mx_ald", "es_es_davefx", "fr_fr_siwis", "de_de_thorsten",
-    }
+        assert f"/resolve/{CATALOGUE_COMMITS[1]}/" in profile.model_url, voice_id
+        assert "rdh" in profile.lineage, voice_id
 
 
 def test_interim_castilian_substitute_is_clean():
     reg = VoiceRegistry.from_manifest(default_manifest_path(), Path("."))
     carlfm = reg.get("es_es_carlfm")
     assert not carlfm.requires_license_review
-    assert license_key(carlfm.license) in PERMISSIVE_LICENSES
+    assert is_license_allowed(carlfm.license)
     assert carlfm.language == "es_ES"
 
 
@@ -242,10 +337,34 @@ def test_license_review_override_wins_over_dataset_license():
     ).requires_license_review
 
 
+def _pinned_language_manifest(tmp_path, voices_dir):
+    """Spanish voices pinned to the stand-in files :func:`_install` writes."""
+    model_sha256 = hashlib.sha256(b"not-a-real-model").hexdigest()
+
+    def entry(voice_id, language, stem, **overrides):
+        config_bytes = json.dumps(
+            {"language": {"code": language}, "dataset": stem.split("-")[1]}
+        ).encode("utf-8")
+        result = _entry(
+            id=voice_id, language=language, model=f"{stem}.onnx", config=f"{stem}.onnx.json",
+            license="CC0", model_sha256=model_sha256,
+            config_sha256=hashlib.sha256(config_bytes).hexdigest(),
+        )
+        result.update(overrides)
+        return result
+
+    voices = [
+        entry("es_mx_ald", "es_MX", "es_MX-ald-medium", is_language_default=True),
+        entry("es_es_carlfm", "es_ES", "es_ES-carlfm-x_low"),
+        entry("es_es_davefx", "es_ES", "es_ES-davefx-medium", is_language_default=True),
+    ]
+    return _write_manifest(tmp_path, voices=voices)
+
+
 def test_default_for_language_prefers_installed_voices(tmp_path):
     voices_dir = tmp_path / "voices"
     _install(voices_dir, "es_ES-davefx-medium", "es_ES")
-    reg = VoiceRegistry.from_manifest(default_manifest_path(), voices_dir)
+    reg = VoiceRegistry.from_manifest(_pinned_language_manifest(tmp_path, voices_dir), voices_dir)
     # es_MX is the closer match but is not on disk, so the installed Castilian
     # voice wins over a voice that cannot speak.
     assert reg.default_for_language("es").id == "es_es_davefx"
@@ -254,6 +373,28 @@ def test_default_for_language_prefers_installed_voices(tmp_path):
 def test_default_for_language_falls_back_to_catalogue_order(tmp_path):
     reg = VoiceRegistry.from_manifest(default_manifest_path(), tmp_path)
     assert reg.default_for_language("es-mx").id == "es_mx_ald"
+
+
+def test_language_default_wins_over_catalogue_order(tmp_path):
+    # carlfm comes first in the catalogue, but davefx is es_ES's language default.
+    voices_dir = tmp_path / "voices"
+    reg = VoiceRegistry.from_manifest(_pinned_language_manifest(tmp_path, voices_dir), voices_dir)
+    assert reg.default_for_language("es-es").id == "es_es_davefx"
+
+
+def test_related_language_default_wins_when_the_exact_locale_is_not_installed(tmp_path):
+    voices_dir = tmp_path / "voices"
+    _install(voices_dir, "es_ES-carlfm-x_low", "es_ES")
+    _install(voices_dir, "es_ES-davefx-medium", "es_ES")
+    reg = VoiceRegistry.from_manifest(_pinned_language_manifest(tmp_path, voices_dir), voices_dir)
+    assert reg.default_for_language("es-mx").id == "es_es_davefx"
+
+
+def test_installed_voice_wins_over_an_uninstalled_language_default(tmp_path):
+    voices_dir = tmp_path / "voices"
+    _install(voices_dir, "es_ES-carlfm-x_low", "es_ES")
+    reg = VoiceRegistry.from_manifest(_pinned_language_manifest(tmp_path, voices_dir), voices_dir)
+    assert reg.default_for_language("es-es").id == "es_es_carlfm"
 
 
 def test_default_for_unknown_language_raises(tmp_path):
@@ -416,20 +557,42 @@ def test_public_dict_shape(tmp_path):
 @pytest.mark.parametrize(
     "spelling",
     ["CC-BY 4.0", "CC BY-4.0", "cc_by_4.0", "CC BY 4.0 ", "CC0-1.0", "Public-Domain",
-     "https://unlicense.org/", "The Unlicense",
+     "https://unlicense.org/", "The Unlicense", "http://unlicense.org",
      "https://creativecommons.org/licenses/by/4.0/"],
 )
 def test_model_card_spellings_of_permissive_licenses_clear_review(spelling):
-    assert license_key(spelling) in PERMISSIVE_LICENSES
+    assert is_license_allowed(spelling)
 
 
 @pytest.mark.parametrize(
     "spelling",
-    ["CC BY-NC-SA 4.0", "CC-BY-NC 4.0", "unknown", "", "see dataset URL",
-     "https://creativecommons.org/licenses/by-nc/4.0/"],
+    # The allow-list: CC BY of any version, 3.0 and its national ports
+    # included, CC BY-SA and Apache-2.0.
+    ["CC BY 3.0", "http://creativecommons.org/licenses/by/3.0/", "CC BY 2.0",
+     "https://creativecommons.org/licenses/by/3.0/es/", "CC BY-SA 4.0", "CC-BY-SA 3.0",
+     "https://creativecommons.org/licenses/by-sa/4.0/", "Apache-2.0", "Apache License 2.0",
+     "https://www.apache.org/licenses/LICENSE-2.0"],
+)
+def test_allow_listed_licenses_clear_review(spelling):
+    assert is_license_allowed(spelling)
+
+
+def test_jenny_dioco_licence_is_a_named_exception():
+    # The one custom license the catalogue accepts; no other custom license passes.
+    assert is_license_allowed(JENNY_DIOCO_LICENSE)
+    assert JENNY_DIOCO_LICENSE == "Jenny (Dioco) licence"
+    for other in ("Jenny licence", "Dioco licence", "See URL", "custom licence"):
+        assert not is_license_allowed(other), other
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["CC BY-NC-SA 4.0", "CC-BY-NC 4.0", "unknown", "", "see dataset URL", "CC BY-ND 4.0",
+     "https://creativecommons.org/licenses/by-nc/4.0/", "CC BY", "GPL-3.0",
+     "https://creativecommons.org/licenses/by-nc-sa/3.0/"],
 )
 def test_restrictive_or_unknown_licenses_still_need_review(spelling):
-    assert license_key(spelling) not in PERMISSIVE_LICENSES
+    assert not is_license_allowed(spelling)
 
 
 def test_profile_quality_defaults_to_unknown():
@@ -596,3 +759,257 @@ def test_directory_named_like_a_model_is_not_installed(tmp_path):
     (tmp_path / "test.onnx").mkdir()
     (tmp_path / "test.onnx.json").write_text("{}", encoding="utf-8")
     assert reg.is_installed(reg.get("test_voice")) is False
+
+
+def test_voice_with_mismatched_hash_is_not_installed(tmp_path):
+    # An old lessac-lineage es_mx_ald left on disk under the re-pinned file name
+    # must not be spoken under the new entry.
+    voices_dir = tmp_path / "voices"
+    voices_dir.mkdir()
+    (voices_dir / "es_MX-ald-medium.onnx").write_bytes(b"old lessac-lineage model")
+    (voices_dir / "es_MX-ald-medium.onnx.json").write_bytes(b"{}")
+    entry = _entry(
+        id="es_mx_ald", model="es_MX-ald-medium.onnx", config="es_MX-ald-medium.onnx.json",
+        model_sha256=hashlib.sha256(b"rdh retrain").hexdigest(),
+        config_sha256=hashlib.sha256(b"{}").hexdigest(),
+    )
+    reg = VoiceRegistry.from_manifest(_write_manifest(tmp_path, voices=[entry]), voices_dir)
+    profile = reg.get("es_mx_ald")
+
+    assert reg.files_present(profile)
+    assert not reg.is_installed(profile)
+    assert reg.installed() == []
+    assert "does not match its catalogue checksum" in reg.not_installed_reason(profile)
+
+    (voices_dir / "es_MX-ald-medium.onnx").write_bytes(b"rdh retrain")
+    assert reg.is_installed(profile)
+    assert reg.not_installed_reason(profile) is None
+
+
+def test_a_file_replaced_under_the_same_size_and_mtime_is_hashed_again(tmp_path):
+    # An import or a copy can keep the old size and modification time; the new
+    # file is still a different file, with its own inode and change time.
+    model_path = tmp_path / "m.onnx"
+    model_path.write_bytes(b"original model")
+    hashing.cached_file_sha256(model_path)
+    replacement_path = tmp_path / "replacement.part"
+    replacement_path.write_bytes(b"replaced model")
+    original_status = model_path.stat()
+    os.utime(replacement_path, ns=(original_status.st_atime_ns, original_status.st_mtime_ns))
+    os.replace(replacement_path, model_path)
+    replaced_status = model_path.stat()
+    assert replaced_status.st_size == original_status.st_size
+    assert replaced_status.st_mtime_ns == original_status.st_mtime_ns
+    expected_sha256 = hashlib.sha256(b"replaced model").hexdigest()
+    assert hashing.cached_file_sha256(model_path) == expected_sha256
+
+
+def test_an_unpinned_voice_is_installed_when_its_files_are_present(tmp_path):
+    reg = VoiceRegistry.from_manifest(_write_manifest(tmp_path), tmp_path)
+    (tmp_path / "test.onnx").write_bytes(b"anything")
+    (tmp_path / "test.onnx.json").write_text("{}", encoding="utf-8")
+    assert reg.is_installed(reg.get("test_voice"))
+
+
+def test_size_and_credit_fields_are_read(tmp_path):
+    entry = _entry(model_size_bytes=63221984, config_size_bytes=5460, credit="Ald: Unlicense.")
+    profile = VoiceRegistry.from_manifest(
+        _write_manifest(tmp_path, voices=[entry]), tmp_path
+    ).get("v")
+    assert profile.model_size_bytes == 63221984
+    assert profile.config_size_bytes == 5460
+    assert profile.credit == "Ald: Unlicense."
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("model_size_bytes", -1), ("model_size_bytes", "60"), ("config_size_bytes", True),
+     ("config_size_bytes", 1.5), ("credit", 7)],
+)
+def test_bad_size_and_credit_fields_are_voice_errors(tmp_path, field, value):
+    manifest = _write_manifest(tmp_path, voices=[_entry(**{field: value})])
+    with pytest.raises(VoiceError):
+        VoiceRegistry.from_manifest(manifest, tmp_path)
+
+
+# -- catalogue fields of HTTP API version 1 -----------------------------------
+
+
+def test_catalogue_fields_default_when_absent(tmp_path):
+    profile = VoiceRegistry.from_manifest(
+        _write_manifest(tmp_path, voices=[_entry()]), tmp_path
+    ).get("v")
+    assert profile.speaker_id is None
+    assert profile.review_status == "unverified"
+    assert profile.is_shown_by_default is True
+    assert profile.is_language_default is False
+
+
+def test_catalogue_fields_are_read(tmp_path):
+    entry = _entry(
+        speaker_id=7, review_status="approved", is_shown_by_default=False,
+        is_language_default=True,
+    )
+    profile = VoiceRegistry.from_manifest(
+        _write_manifest(tmp_path, voices=[entry]), tmp_path
+    ).get("v")
+    assert profile.speaker_id == 7
+    assert profile.review_status == "approved"
+    assert profile.is_shown_by_default is False
+    assert profile.is_language_default is True
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("speaker_id", -1), ("speaker_id", True), ("speaker_id", "3"), ("speaker_id", 1.5),
+     ("review_status", "rejected"), ("review_status", "maybe"),
+     ("is_shown_by_default", "yes"), ("is_language_default", 1)],
+)
+def test_bad_catalogue_fields_are_voice_errors(tmp_path, field, value):
+    # A rejected voice is never catalogued, so "rejected" is refused too.
+    manifest = _write_manifest(tmp_path, voices=[_entry(**{field: value})])
+    with pytest.raises(VoiceError):
+        VoiceRegistry.from_manifest(manifest, tmp_path)
+
+
+# -- Chinese support files ----------------------------------------------------
+
+
+def _chinese_files(data_dir: Path) -> dict:
+    """Write stand-in g2pW and tokenizer files; return their recorded checksums."""
+    import hashlib
+
+    contents = {
+        "g2pW/g2pw.onnx": b"model",
+        "g2pW/config.py": b"model_source = 'bert-base-chinese'\n",
+        "huggingface/hub/models--bert-base-chinese/snapshots/abc/vocab.txt": b"[PAD]\n",
+        "huggingface/hub/models--bert-base-chinese/refs/main": b"abc",
+    }
+    for relative_path, data in contents.items():
+        path = data_dir / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()}
+
+
+def _chinese_manifest(tmp_path: Path, file_sha256s) -> Path:
+    manifest = tmp_path / "voices.json"
+    content = {"voices": [_entry()], "chinese_support": {"file_sha256s": file_sha256s}}
+    manifest.write_text(json.dumps(content), encoding="utf-8")
+    return manifest
+
+
+def test_bundled_manifest_carries_the_chinese_support_block(tmp_path):
+    registry = VoiceRegistry.from_manifest(default_manifest_path(), tmp_path)
+    assert registry.chinese_support is not None
+    raw = json.loads(default_manifest_path().read_text(encoding="utf-8"))
+    assert raw["chinese_support"]["g2pw_archive_sha256"] == (
+        "252c6f561c11014fbb243d70aec993a816d82109887b91edcda0261ab9967060"
+    )
+    assert "_placeholder" not in raw["chinese_support"]
+
+
+def test_bundled_chinese_support_records_every_g2pw_and_tokenizer_file(tmp_path):
+    # Every file of the g2pW archive at piper-checkpoints 0d8f505 (its members
+    # sit at the archive root, unpacked into g2pW/) and of the bert-base-chinese
+    # tokenizer at 8f23c25, in the Hugging Face cache layout the add-on ships.
+    registry = VoiceRegistry.from_manifest(default_manifest_path(), tmp_path)
+    snapshot = (
+        "huggingface/hub/models--bert-base-chinese/snapshots/"
+        "8f23c25b06e129b6c986331a13d8d025a92cf0ea"
+    )
+    assert set(registry.chinese_support.file_sha256s) == {
+        "g2pW/g2pw.onnx", "g2pW/config.py", "g2pW/POLYPHONIC_CHARS.txt",
+        "g2pW/MONOPHONIC_CHARS.txt", "g2pW/version",
+        "huggingface/hub/models--bert-base-chinese/refs/main",
+        f"{snapshot}/config.json", f"{snapshot}/tokenizer.json",
+        f"{snapshot}/tokenizer_config.json", f"{snapshot}/vocab.txt",
+    }
+    refs_main_sha256 = hashlib.sha256(b"8f23c25b06e129b6c986331a13d8d025a92cf0ea").hexdigest()
+    assert registry.chinese_support.file_sha256s[
+        "huggingface/hub/models--bert-base-chinese/refs/main"
+    ] == refs_main_sha256
+
+
+def test_chinese_support_matching_files_pass(tmp_path):
+    data_dir = tmp_path / "data"
+    sha256s = _chinese_files(data_dir)
+    registry = VoiceRegistry.from_manifest(_chinese_manifest(tmp_path, sha256s), tmp_path)
+    assert chinese_support_problem(registry.chinese_support, data_dir) is None
+
+
+def test_chinese_support_changed_file_is_a_problem(tmp_path):
+    data_dir = tmp_path / "data"
+    sha256s = _chinese_files(data_dir)
+    registry = VoiceRegistry.from_manifest(_chinese_manifest(tmp_path, sha256s), tmp_path)
+    (data_dir / "g2pW" / "config.py").write_bytes(b"import os\n")
+    problem = chinese_support_problem(registry.chinese_support, data_dir)
+    assert "g2pW/config.py" in problem
+    assert "checksum" in problem
+
+
+def test_chinese_support_missing_file_is_a_problem(tmp_path):
+    data_dir = tmp_path / "data"
+    sha256s = _chinese_files(data_dir)
+    registry = VoiceRegistry.from_manifest(_chinese_manifest(tmp_path, sha256s), tmp_path)
+    (data_dir / "huggingface/hub/models--bert-base-chinese/snapshots/abc/vocab.txt").unlink()
+    assert "missing" in chinese_support_problem(registry.chinese_support, data_dir)
+
+
+def test_chinese_support_unrecorded_g2pw_file_is_a_problem(tmp_path):
+    # Every file in g2pW/ must be accounted for, not just the recorded ones.
+    data_dir = tmp_path / "data"
+    sha256s = _chinese_files(data_dir)
+    registry = VoiceRegistry.from_manifest(_chinese_manifest(tmp_path, sha256s), tmp_path)
+    (data_dir / "g2pW" / "extra.py").write_bytes(b"print('hi')\n")
+    assert "extra.py" in chinese_support_problem(registry.chinese_support, data_dir)
+
+
+def test_chinese_support_unrecorded_tokenizer_file_is_a_problem(tmp_path):
+    # The whole tokenizer tree is checked too, refs/main included.
+    data_dir = tmp_path / "data"
+    sha256s = _chinese_files(data_dir)
+    registry = VoiceRegistry.from_manifest(_chinese_manifest(tmp_path, sha256s), tmp_path)
+    tokenizer = data_dir / "huggingface/hub/models--bert-base-chinese"
+    (tokenizer / "snapshots" / "abc" / "tokenizer.json").write_bytes(b"{}")
+    assert "tokenizer.json" in chinese_support_problem(registry.chinese_support, data_dir)
+
+
+def test_chinese_support_changed_tokenizer_ref_is_a_problem(tmp_path):
+    data_dir = tmp_path / "data"
+    sha256s = _chinese_files(data_dir)
+    registry = VoiceRegistry.from_manifest(_chinese_manifest(tmp_path, sha256s), tmp_path)
+    (data_dir / "huggingface/hub/models--bert-base-chinese/refs/main").write_bytes(b"other")
+    assert "refs/main" in chinese_support_problem(registry.chinese_support, data_dir)
+
+
+def test_chinese_support_missing_tokenizer_tree_is_a_problem(tmp_path):
+    import shutil
+
+    data_dir = tmp_path / "data"
+    sha256s = _chinese_files(data_dir)
+    registry = VoiceRegistry.from_manifest(_chinese_manifest(tmp_path, sha256s), tmp_path)
+    shutil.rmtree(data_dir / "huggingface")
+    problem = chinese_support_problem(registry.chinese_support, data_dir)
+    assert "models--bert-base-chinese" in problem
+
+
+def test_chinese_support_without_recorded_checksums_is_a_problem(tmp_path):
+    data_dir = tmp_path / "data"
+    _chinese_files(data_dir)
+    registry = VoiceRegistry.from_manifest(_chinese_manifest(tmp_path, {}), tmp_path)
+    assert "not recorded" in chinese_support_problem(registry.chinese_support, data_dir)
+    bare = VoiceRegistry.from_manifest(_write_manifest(tmp_path), tmp_path)
+    assert bare.chinese_support is None
+    assert "not recorded" in chinese_support_problem(bare.chinese_support, data_dir)
+
+
+@pytest.mark.parametrize(
+    "file_sha256s",
+    [{"../g2pW/x": "a" * 64}, {"/abs/x": "a" * 64}, {"g2pW/x": "short"}, ["g2pW/x"],
+     {"g2pW/../../x": "a" * 64}, {"g2pW\\x": "a" * 64}, {"C:g2pW/x": "a" * 64},
+     {"": "a" * 64}],
+)
+def test_bad_chinese_support_entries_are_voice_errors(tmp_path, file_sha256s):
+    with pytest.raises(VoiceError):
+        VoiceRegistry.from_manifest(_chinese_manifest(tmp_path, file_sha256s), tmp_path)

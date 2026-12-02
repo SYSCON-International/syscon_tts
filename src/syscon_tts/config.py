@@ -1,43 +1,6 @@
-"""Runtime configuration.
+"""Runtime configuration: an explicit argument, then a ``SYSCON_TTS_*`` variable, then a default.
 
-Resolution order for every setting is: explicit argument > environment
-variable > platform default. Nothing is derived from the source tree, so the
-package behaves identically whether it is installed into ``site-packages``,
-run from a checkout, or imported inside the APU's Django process.
-
-Environment variables (all optional):
-
-================================== =========================================
-``SYSCON_TTS_MANIFEST``            Voice manifest JSON path
-``SYSCON_TTS_EXTRA_MANIFEST``      Second manifest layered over the first
-``SYSCON_TTS_VOICES_DIR``          Directory holding the ``.onnx`` voice models
-``SYSCON_TTS_ALERTS_DIR``          Directory alert WAVs are written to
-``SYSCON_TTS_DEFAULT_VOICE``       Voice used when no voice/language is named
-``SYSCON_TTS_DEFAULT_VOICES``      Per-language defaults, ``es_MX=es_mx_ald,...``
-``SYSCON_TTS_HOST``                Bind host for the optional HTTP server
-``SYSCON_TTS_PORT``                Bind port for the optional HTTP server
-``SYSCON_TTS_MAX_CHARS``           Maximum text length per HTTP request
-``SYSCON_TTS_MAX_ALERT_CHARS``     Maximum alert text length (library path)
-``SYSCON_TTS_MAX_LOADED_VOICES``   Voice models kept resident in memory
-``SYSCON_TTS_THREADS``             CPU threads per synthesis (default: all)
-``SYSCON_TTS_FILE_MODE``           Mode for generated audio, e.g. ``0644``
-``SYSCON_TTS_DIR_MODE``            Mode for directories this package creates
-================================== =========================================
-
-Callers that already know their paths -- the APU, which has them in Django
-settings -- should skip the environment entirely and pass overrides::
-
-    load_settings(alerts_dir=Path(settings.MEDIA_ROOT, "public_alert_sounds"))
-
-Overrides and environment values go through the same normalization, so
-``default_voices={"es-mx": ...}`` and ``SYSCON_TTS_DEFAULT_VOICES=es-mx=...``
-mean the same thing, and ``file_mode="0644"`` is read as octal.
-
-Voice models default to ``/var/lib/syscon-tts/voices``. Deliberately *not*
-under Django's ``MEDIA_ROOT``: the APU's ``backup_plantstar`` copies the whole
-media tree into every backup, and voice models are large, immutable, and
-re-downloadable -- they do not belong in one. Generated alert audio does live
-under ``MEDIA_ROOT`` (it has to be web-served), but it is ephemeral.
+``ENV_NAMES`` maps each setting to its variable; overrides and variables are normalized alike.
 """
 
 from __future__ import annotations
@@ -54,9 +17,9 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 
 APP_NAME = "syscon-tts"
 
-#: Voice used when the caller names neither a voice nor a language. Public
-#: domain (LibriVox), so it can ship to a customer without a license review.
-DEFAULT_VOICE = "en_us_kristin"
+#: Voice used when the caller names neither a voice nor a language: the US
+#: English language default, the best-rated libritts-high speaker (CC BY 4.0).
+DEFAULT_VOICE = "en_us_libritts_high_p1422"
 
 #: System-wide data directory on Linux; see :func:`resolve_data_dir`.
 SYSTEM_DATA_DIR = Path("/var/lib") / APP_NAME
@@ -84,13 +47,13 @@ DEFAULT_MAX_LOADED_VOICES = 3
 #: plant floor wants to hear.
 DEFAULT_MAX_ALERT_CHARS = 1000
 
-#: Longest text the HTTP ``/synthesize`` endpoint accepts. Each character of
-#: un-punctuated text costs Piper on the order of a megabyte of RSS while it is
-#: synthesized (one long utterance is not split internally), so the old 20000
-#: let one unauthenticated request ask for tens of gigabytes. 2000 bounds a
-#: request to a couple of GB; lower it further on a small box, and keep
-#: ``max_alert_chars`` modest for the same reason.
-DEFAULT_MAX_TEXT_CHARS = 2000
+#: Longest text the HTTP ``/synthesize`` endpoint accepts (HTTP API version 1).
+#: Each character of un-punctuated text costs Piper on the order of a megabyte
+#: of RSS while it is synthesized (one long utterance is not split internally),
+#: so an unbounded limit lets one unauthenticated request ask for gigabytes. A
+#: thousand characters is about a minute of speech, the same as
+#: ``max_alert_chars``.
+DEFAULT_MAX_TEXT_CHARS = 1000
 
 #: How many ``/synthesize`` requests the HTTP server runs at once; the rest get
 #: 503. Synthesis is CPU-bound and memory scales with text length, so admitting
@@ -170,10 +133,9 @@ def parse_mode(value: Any, name: str = "mode") -> int:
 
 
 def parse_default_voices(value: str) -> Dict[str, str]:
-    """Parse ``"es_MX=es_mx_ald,zh_CN=zh_cn_huayan"`` into a mapping.
+    """Parse ``"es_MX=es_mx_ald,es_ES=es_es_carlfm"`` into a language-to-voice mapping.
 
-    Keys are normalized to this package's language spelling, so ``zh-hans=...``
-    and ``zh_CN=...`` both land on ``zh_CN``.
+    Keys take this package's spelling: ``zh-hans=...`` and ``zh_CN=...`` both land on ``zh_CN``.
     """
     from .voices import normalize_language  # local import: avoids a cycle
 
@@ -207,10 +169,15 @@ class Settings:
     # reused id replaces the bundled entry. Lets a site add its own voice
     # without forking the packaged catalogue.
     extra_manifest: Optional[Path] = None
-    # Directory holding the downloaded .onnx voice models.
-    voices_dir: Path = field(default_factory=lambda: default_data_dir() / "voices")
-    # Directory generated alert WAVs are written to.
-    alerts_dir: Path = field(default_factory=lambda: default_data_dir() / "alerts")
+    # Data directory. Piper's download_dir points here, so it must never be the
+    # current directory; the Chinese g2pW model and tokenizer are read from it.
+    data_dir: Path = field(default_factory=default_data_dir)
+    # Directory holding the downloaded .onnx voice models; data_dir/voices
+    # when not given.
+    voices_dir: Optional[Path] = None
+    # Directory generated alert WAVs are written to; data_dir/alerts when not
+    # given.
+    alerts_dir: Optional[Path] = None
     host: str = "127.0.0.1"
     port: int = 5002
     default_voice: str = DEFAULT_VOICE
@@ -228,6 +195,9 @@ class Settings:
     threads: Optional[int] = None
     file_mode: int = DEFAULT_FILE_MODE
     dir_mode: int = DEFAULT_DIR_MODE
+    # Offer model files found in voices_dir that no manifest entry claims. The
+    # HTTP service turns it off, so it offers catalogued voices only.
+    voice_discovery: bool = True
     # Run Piper synthesis in a separate worker process so an espeak-ng crash
     # (the pinned engine can segfault on crafted text) surfaces as
     # SynthesisError instead of taking down the embedding process -- on the
@@ -249,6 +219,11 @@ class Settings:
     def __post_init__(self) -> None:
         # Validating here rather than in load_settings also covers callers who
         # construct Settings(...) directly.
+        if self.data_dir is not None:
+            self.data_dir = _coerce("data_dir", self.data_dir)
+        for name, child_name in _DATA_DIR_CHILDREN.items():
+            if getattr(self, name) is None and self.data_dir is not None:
+                setattr(self, name, self.data_dir / child_name)
         for f in fields(self):
             value = getattr(self, f.name)
             if value is None and f.name not in _OPTIONAL_FIELDS:
@@ -259,6 +234,7 @@ class Settings:
         return {
             "voices_manifest": str(self.voices_manifest),
             "extra_manifest": str(self.extra_manifest) if self.extra_manifest else None,
+            "data_dir": str(self.data_dir),
             "voices_dir": str(self.voices_dir),
             "alerts_dir": str(self.alerts_dir),
             "host": self.host,
@@ -272,6 +248,7 @@ class Settings:
             "threads": self.threads,
             "file_mode": f"{self.file_mode:04o}",
             "dir_mode": f"{self.dir_mode:04o}",
+            "voice_discovery": self.voice_discovery,
             "worker_isolation": self.worker_isolation,
             "worker_user": self.worker_user,
             "worker_timeout": self.worker_timeout,
@@ -279,14 +256,16 @@ class Settings:
 
 
 _PATH_FIELDS = frozenset(
-    {"voices_manifest", "extra_manifest", "voices_dir", "alerts_dir"}
+    {"voices_manifest", "extra_manifest", "data_dir", "voices_dir", "alerts_dir"}
 )
+#: Directories that default to a child of ``data_dir``, and that child's name.
+_DATA_DIR_CHILDREN = {"voices_dir": "voices", "alerts_dir": "alerts"}
 _INT_FIELDS = frozenset(
     {"port", "max_text_chars", "max_alert_chars", "max_loaded_voices",
      "max_concurrent_synthesis", "threads"}
 )
 _MODE_FIELDS = frozenset({"file_mode", "dir_mode"})
-_BOOL_FIELDS = frozenset({"worker_isolation"})
+_BOOL_FIELDS = frozenset({"voice_discovery", "worker_isolation"})
 _FLOAT_FIELDS = frozenset({"worker_timeout"})
 _OPTIONAL_FIELDS = frozenset({"extra_manifest", "threads", "worker_user"})
 
@@ -294,6 +273,7 @@ _OPTIONAL_FIELDS = frozenset({"extra_manifest", "threads", "worker_user"})
 ENV_NAMES = {
     "voices_manifest": "SYSCON_TTS_MANIFEST",
     "extra_manifest": "SYSCON_TTS_EXTRA_MANIFEST",
+    "data_dir": "SYSCON_TTS_DATA_DIR",
     "voices_dir": "SYSCON_TTS_VOICES_DIR",
     "alerts_dir": "SYSCON_TTS_ALERTS_DIR",
     "host": "SYSCON_TTS_HOST",
@@ -307,6 +287,7 @@ ENV_NAMES = {
     "threads": "SYSCON_TTS_THREADS",
     "file_mode": "SYSCON_TTS_FILE_MODE",
     "dir_mode": "SYSCON_TTS_DIR_MODE",
+    "voice_discovery": "SYSCON_TTS_VOICE_DISCOVERY",
     "worker_isolation": "SYSCON_TTS_WORKER_ISOLATION",
     "worker_user": "SYSCON_TTS_WORKER_USER",
     "worker_timeout": "SYSCON_TTS_WORKER_TIMEOUT",
@@ -314,6 +295,13 @@ ENV_NAMES = {
 
 #: Strings that mean "off" for a boolean setting; everything else is true.
 _FALSEY = frozenset({"0", "false", "no", "off", ""})
+
+
+def data_dir_reason() -> str:
+    """Why :func:`load_settings` without overrides reads the data directory it does."""
+    if os.environ.get(ENV_NAMES["data_dir"]):
+        return f"from {ENV_NAMES['data_dir']}"
+    return resolve_data_dir()[1]
 
 
 def parse_bool(value: Any, name: str = "flag") -> bool:
@@ -404,10 +392,5 @@ def load_settings(**overrides: Any) -> Settings:
             except ValueError as exc:
                 raise ValueError(f"{env_name}: {exc}") from None
 
-    # One data-dir lookup for both defaults rather than one per field.
-    if "voices_dir" not in values or "alerts_dir" not in values:
-        data_dir = default_data_dir()
-        values.setdefault("voices_dir", data_dir / "voices")
-        values.setdefault("alerts_dir", data_dir / "alerts")
-
+    # voices_dir and alerts_dir left unset follow data_dir (Settings.__post_init__).
     return Settings(**values)

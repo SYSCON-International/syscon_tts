@@ -10,9 +10,15 @@ caller -- is verified on every platform, including the Windows and macOS boxes
 where Piper cannot run at all.
 """
 
-import pytest
+import sys
+import time
+import types
 
-from syscon_tts.config import Settings, default_manifest_path
+import pytest
+from catalogue_fixtures import placeholder_catalogue
+
+from syscon_tts import worker as worker_mod
+from syscon_tts.config import Settings
 from syscon_tts.engine import (
     SynthesisError,
     SynthesisUnavailableError,
@@ -20,14 +26,21 @@ from syscon_tts.engine import (
     TTSEngine,
     piper_available,
 )
-from syscon_tts.voices import VoiceRegistry
-from syscon_tts.worker import _CRASH_SENTINEL, _HANG_SENTINEL, WorkerEngine
+from syscon_tts.voices import UnknownVoiceError, VoiceRegistry, VoiceUnavailableError
+from syscon_tts.worker import (
+    _CRASH_SENTINEL,
+    _HANG_SENTINEL,
+    _SILENCE_SENTINEL,
+    WorkerCrashedError,
+    WorkerEngine,
+    WorkerTimeoutError,
+)
 
 
 def _settings(tmp_path, **overrides) -> Settings:
-    """A worker pointed at an empty voices dir with one catalogued voice."""
+    """A worker over the test catalogue and an empty voices dir."""
     return Settings(
-        voices_manifest=default_manifest_path(),
+        voices_manifest=placeholder_catalogue(tmp_path / "catalogue"),
         voices_dir=tmp_path / "voices",
         alerts_dir=tmp_path / "alerts",
         default_voice="en_us_kristin",
@@ -63,8 +76,10 @@ def test_a_worker_crash_becomes_synthesis_error(tmp_path, monkeypatch):
     monkeypatch.setenv("SYSCON_TTS_WORKER_SELFTEST", "1")
     engine = WorkerEngine(_settings(tmp_path))
     try:
-        with pytest.raises(SynthesisError) as excinfo:
+        # Its own class, so the HTTP service can answer a retryable 503.
+        with pytest.raises(WorkerCrashedError) as excinfo:
             engine.synthesize_wav(_CRASH_SENTINEL, "en_us_kristin")
+        assert isinstance(excinfo.value, SynthesisError)
         assert "worker" in str(excinfo.value)
     finally:
         engine.close()
@@ -77,8 +92,6 @@ def test_the_worker_respawns_after_a_crash(tmp_path, monkeypatch):
     # about an unknown voice -- rejected before Piper is touched -- so this runs
     # identically on Linux (Piper present, no models) and on Windows/macOS,
     # which is the leg the previous "render real audio" version failed on.
-    from syscon_tts.voices import UnknownVoiceError
-
     monkeypatch.setenv("SYSCON_TTS_WORKER_SELFTEST", "1")
     engine = WorkerEngine(_settings(tmp_path))
     try:
@@ -107,14 +120,164 @@ def test_a_hung_worker_times_out_and_is_killed(tmp_path, monkeypatch):
     monkeypatch.setenv("SYSCON_TTS_WORKER_SELFTEST", "1")
     engine = WorkerEngine(_settings(tmp_path, worker_timeout=0.75))
     try:
-        with pytest.raises(SynthesisError) as excinfo:
+        engine.loaded_voice_ids()  # a warm worker: its first request has the longer deadline
+        with pytest.raises(WorkerTimeoutError) as excinfo:
             engine.synthesize_wav(_HANG_SENTINEL, "en_us_kristin")
+        assert isinstance(excinfo.value, SynthesisError)
         assert "did not respond" in str(excinfo.value)
         # The worker it killed must not wedge the next request: a fresh one
-        # answers (unavailable here, since this host has no Piper).
-        if not piper_available():
-            with pytest.raises(SynthesisUnavailableError):
-                engine.synthesize_wav("after the hang", "en_us_kristin")
+        # answers. An unknown voice is refused before Piper is touched, so this
+        # holds on every host.
+        with pytest.raises(UnknownVoiceError):
+            engine.synthesize_wav("after the hang", "no_such_voice")
+    finally:
+        engine.close()
+
+
+def test_a_slow_first_load_inside_its_deadline_leaves_a_warm_worker(tmp_path, monkeypatch):
+    # The first request after a worker starts pays the cold load, so it waits
+    # FIRST_LOAD_TIMEOUT rather than worker_timeout; the worker it loaded stays.
+    monkeypatch.setenv("SYSCON_TTS_WORKER_SELFTEST", "1")
+    monkeypatch.setenv("SYSCON_TTS_WORKER_SELFTEST_FIRST_REQUEST_SECONDS", "1.5")
+    monkeypatch.setattr(worker_mod, "FIRST_LOAD_TIMEOUT", 10.0)
+    engine = WorkerEngine(_settings(tmp_path, worker_timeout=0.5))
+    try:
+        assert engine.synthesize_wav(_SILENCE_SENTINEL, "en_us_kristin").startswith(b"RIFF")
+        warm_pid = engine.worker_pid
+        assert warm_pid is not None
+        assert engine.synthesize_wav(_SILENCE_SENTINEL, "en_us_kristin").startswith(b"RIFF")
+        assert engine.worker_pid == warm_pid
+    finally:
+        engine.close()
+
+
+def test_a_first_request_hung_past_its_deadline_is_stopped(tmp_path, monkeypatch):
+    monkeypatch.setenv("SYSCON_TTS_WORKER_SELFTEST", "1")
+    monkeypatch.setattr(worker_mod, "FIRST_LOAD_TIMEOUT", 1.5)
+    engine = WorkerEngine(_settings(tmp_path, worker_timeout=0.5))
+    try:
+        started = time.monotonic()
+        with pytest.raises(WorkerTimeoutError, match="within 1.5s"):
+            engine.synthesize_wav(_HANG_SENTINEL, "en_us_kristin")
+        assert time.monotonic() - started >= 1.5
+        assert engine.worker_pid is None
+    finally:
+        engine.close()
+
+
+def test_later_requests_keep_the_worker_timeout(tmp_path, monkeypatch):
+    monkeypatch.setenv("SYSCON_TTS_WORKER_SELFTEST", "1")
+    monkeypatch.setattr(worker_mod, "FIRST_LOAD_TIMEOUT", 30.0)
+    engine = WorkerEngine(_settings(tmp_path, worker_timeout=0.75))
+    try:
+        assert engine.loaded_voice_ids() == []  # the first request warms the worker
+        started = time.monotonic()
+        with pytest.raises(WorkerTimeoutError, match="within 0.75s"):
+            engine.synthesize_wav(_HANG_SENTINEL, "en_us_kristin")
+        assert time.monotonic() - started < 10
+    finally:
+        engine.close()
+
+
+def test_a_worker_that_cannot_start_is_a_crash(tmp_path, monkeypatch):
+    # A failed exec is as retryable as a crash, not an unexpected fault.
+    def failing_popen(*args, **kwargs):
+        raise OSError("exec format error")
+
+    monkeypatch.setattr(worker_mod.subprocess, "Popen", failing_popen)
+    engine = WorkerEngine(_settings(tmp_path))
+    try:
+        with pytest.raises(WorkerCrashedError, match="could not be started"):
+            engine.synthesize_wav("hello", "en_us_kristin")
+        assert engine.worker_pid is None
+    finally:
+        engine.close()
+
+
+def test_an_unknown_worker_user_is_a_clear_configuration_error(tmp_path, monkeypatch):
+    # pwd.getpwnam's KeyError used to escape raw, so the service answered 500.
+    fake_pwd = types.ModuleType("pwd")
+
+    def missing_account(name):
+        raise KeyError(f"getpwnam(): name not found: '{name}'")
+
+    fake_pwd.getpwnam = missing_account
+    fake_grp = types.ModuleType("grp")
+    fake_grp.getgrall = list
+    monkeypatch.setitem(sys.modules, "pwd", fake_pwd)
+    monkeypatch.setitem(sys.modules, "grp", fake_grp)
+    spawned = []
+    monkeypatch.setattr(worker_mod.subprocess, "Popen", lambda *args, **kwargs: spawned.append(1))
+    engine = WorkerEngine(_settings(tmp_path, worker_user="no_such_account"))
+    # Only around the call: pathlib cannot build a path on Windows while os.name says posix.
+    with monkeypatch.context() as root_on_posix:
+        root_on_posix.setattr(worker_mod.os, "name", "posix")
+        root_on_posix.setattr(worker_mod.os, "geteuid", lambda: 0, raising=False)
+        try:
+            engine.synthesize_wav("hello", "en_us_kristin")
+        except Exception as error:  # noqa: BLE001 - checked below, outside the patch
+            raised = error
+        else:
+            raised = None
+    engine.close()
+    assert isinstance(raised, SynthesisUnavailableError), repr(raised)
+    assert "SYSCON_TTS_WORKER_USER" in str(raised)
+    assert "no_such_account" in str(raised)
+    assert spawned == []
+
+
+def test_a_worker_that_dies_before_its_settings_is_a_crash(tmp_path, monkeypatch):
+    real_write_frame = worker_mod._write_frame
+    writes = []
+
+    def broken_first_write(stream, data):
+        writes.append(data)
+        if len(writes) == 1:
+            raise BrokenPipeError("the worker is gone")
+        real_write_frame(stream, data)
+
+    monkeypatch.setattr(worker_mod, "_write_frame", broken_first_write)
+    engine = WorkerEngine(_settings(tmp_path))
+    try:
+        with pytest.raises(WorkerCrashedError, match="could not be started"):
+            engine.synthesize_wav("hello", "en_us_kristin")
+        # The half-started worker was dropped; the next request gets a fresh one.
+        with pytest.raises(UnknownVoiceError):
+            engine.synthesize_wav("after", "no_such_voice")
+    finally:
+        engine.close()
+
+
+@pytest.mark.skipif(not piper_available(), reason="needs Piper to reach the voice checks")
+def test_unavailable_voice_propagates_as_itself(tmp_path):
+    # A Chinese voice whose g2pW files cannot be verified is refused in the
+    # worker, and must arrive as itself so the service can answer 409.
+    voices_dir = tmp_path / "voices"
+    voices_dir.mkdir()
+    (voices_dir / "zh_CN-huayan-medium.onnx").write_bytes(b"model")
+    (voices_dir / "zh_CN-huayan-medium.onnx.json").write_text("{}", encoding="utf-8")
+    engine = WorkerEngine(_settings(tmp_path, data_dir=tmp_path / "data"))
+    try:
+        with pytest.raises(VoiceUnavailableError, match="Chinese support"):
+            engine.synthesize_wav("ni hao", "zh_cn_huayan")
+    finally:
+        engine.close()
+
+
+@pytest.mark.skipif(not piper_available(), reason="needs Piper to reach the voice checks")
+def test_the_worker_refuses_a_model_that_does_not_match_the_catalogue(tmp_path):
+    # Inside the worker's _load_voice, an old file under a re-pinned name is
+    # never loaded either, and the caller hears why.
+    from syscon_tts.voices import VoiceNotInstalledError
+
+    voices_dir = tmp_path / "voices"
+    voices_dir.mkdir()
+    (voices_dir / "es_MX-ald-medium.onnx").write_bytes(b"old lessac-lineage model")
+    (voices_dir / "es_MX-ald-medium.onnx.json").write_text("{}", encoding="utf-8")
+    engine = WorkerEngine(_settings(tmp_path))
+    try:
+        with pytest.raises(VoiceNotInstalledError, match="does not match its catalogue checksum"):
+            engine.synthesize_wav("hola", "es_mx_ald")
     finally:
         engine.close()
 
@@ -173,8 +336,6 @@ def test_worker_renders_real_audio_end_to_end():
 
 
 def test_unknown_voice_propagates(tmp_path):
-    from syscon_tts.voices import UnknownVoiceError
-
     engine = WorkerEngine(_settings(tmp_path))
     try:
         with pytest.raises(UnknownVoiceError):
@@ -213,7 +374,8 @@ def test_a_closed_alert_synthesizer_refuses_to_render(tmp_path):
     from syscon_tts.alerts import AlertSynthesizer
 
     settings = _settings(tmp_path)
-    synth = AlertSynthesizer(settings=settings, engine=TTSEngine(VoiceRegistry.from_settings(settings)))
+    engine = TTSEngine(VoiceRegistry.from_settings(settings))
+    synth = AlertSynthesizer(settings=settings, engine=engine)
     synth.close()
     synth.close()  # idempotent, and the in-process engine has no close()
 
@@ -271,9 +433,9 @@ def test_alert_synthesizer_survives_a_worker_crash(tmp_path, monkeypatch):
     try:
         with pytest.raises(SynthesisError):
             synth.ensure(_CRASH_SENTINEL)
-        # The manager is still alive and the next alert gets a fresh worker.
-        if not piper_available():
-            with pytest.raises(SynthesisUnavailableError):
-                synth.ensure("the plant keeps announcing")
+        # The manager is still alive and the next alert gets a fresh worker,
+        # which answers (an unknown voice is refused on every host).
+        with pytest.raises(UnknownVoiceError):
+            synth.ensure("the plant keeps announcing", voice="no_such_voice")
     finally:
         worker.close()

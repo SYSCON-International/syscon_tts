@@ -1,66 +1,11 @@
-"""Process isolation for Piper synthesis.
+"""Process isolation for Piper synthesis: an espeak-ng fault kills the worker, not the caller.
 
-The pinned ``piper-phonemize 1.1.0`` bundles a 2023 ``espeak-ng`` that can
-**segfault on crafted text** -- reproduced at 150-200 characters, inside the
-APU's 200-character public-address limit. When synthesis runs in the caller's
-own process -- on the APU that is the *root* Tornado socket manager -- such a
-crash is memory corruption that takes the whole process down: every websocket
-it serves drops, plant-floor announcements go silent until a restart, and a
-corrupted root process is a possible route to code execution.
-
-This module runs synthesis in a separate worker process. A crash there becomes
-a :class:`~syscon_tts.engine.SynthesisError` in the caller instead of killing
-it, and the worker runs unprivileged, so the fault never has root to work with.
-
-Why a fresh interpreter, not ``multiprocessing``
-------------------------------------------------
-The worker is a **fresh Python interpreter** -- ``python -I`` running
-:mod:`syscon_tts._worker_entry` under :class:`subprocess.Popen` -- not a
-``multiprocessing`` child. ``multiprocessing`` "spawn" re-imports the
-embedder's ``__main__``; on the APU that is ``ProcessSpawner.py``, whose
-module-level ``django.setup()`` would then re-run **as root**, doubling the
-worker's memory and its root-time attack surface, and failing outright on any
-host whose main script has no ``if __name__ == "__main__"`` guard. A clean
-``-I`` interpreter imports none of that, builds its own
-:class:`~syscon_tts.engine.TTSEngine`, and keeps voice models resident across
-requests, so the model cache is preserved -- it simply lives in the worker.
-
-Forking was never an option: the APU is multithreaded (synthesis is driven from
-a Tornado thread pool), and forking a process that holds onnxruntime's thread
-pool and arbitrary interpreter locks is its own source of deadlocks.
-
-Privilege separation
---------------------
-On the APU the parent is root, so the worker is dropped to ``worker_user`` at
-exec, by the OS (:class:`subprocess.Popen`'s ``user``/``group``), before this
-package's code runs in the child. The worker only ever *reads* voice models and
-returns WAV bytes; the caller writes the file. So the unprivileged account
-needs read access to the voices directory and nothing more (models are
-installed ``0640``/``0644``; see the changelog and DEPLOY). When no
-``worker_user`` is set on a root host, the worker would run as root; that is a
-deployment defect, so it is logged loudly on the first spawn.
-
-Why the caller never unpickles the worker's replies
----------------------------------------------------
-The worker is the process most likely to be corrupted -- it runs the fragile
-espeak-ng on attacker-influenced text -- so the caller (root, on the APU) must
-not unpickle what it sends. Every frame is raw length-prefixed bytes: requests
-are JSON, replies are a one-byte tag plus either raw audio or JSON. The caller
-decodes with :func:`json.loads`, which executes nothing, maps an error only to a
-fixed whitelist of exception classes, and caps the frame size. A worker that
-*hangs* rather than crashes is bounded too: every request waits at most
-``worker_timeout`` seconds, then the worker is killed.
-
-Concurrency
------------
-One worker, one request at a time, serialized by a lock on the caller side.
-That matches the engine's existing per-voice serialization: synthesis is a
-CPU-bound burn and parallel synthesis on one box that also runs the plant is
-not a win.
+A crash becomes :class:`WorkerCrashedError`; a root caller drops the worker to ``worker_user``.
 """
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -70,6 +15,8 @@ import struct
 import subprocess
 import sys
 import threading
+import time
+import wave
 from typing import List, Optional
 
 from .config import Settings
@@ -85,19 +32,47 @@ from .voices import (
     VoiceError,
     VoiceNotInstalledError,
     VoiceRegistry,
+    VoiceUnavailableError,
 )
 
 logger = logging.getLogger(__name__)
 
+# Why a fresh interpreter (``python -I _worker_entry.py`` under Popen) and not
+# multiprocessing: "spawn" re-imports the embedder's __main__, so a module-level
+# django.setup() there would re-run in the worker, as root on a root host; and
+# forking a multithreaded process that holds onnxruntime's thread pool deadlocks.
+# The worker builds its own TTSEngine, so loaded models stay resident across requests.
+#
+# Privilege: a root caller drops the worker to worker_user at exec (Popen user/group),
+# before any of this package runs in it. The worker only reads voice models; the
+# caller writes the audio.
+#
+# Why replies are never unpickled: the worker runs espeak-ng on untrusted text, so it
+# is the process most likely to be corrupted. Frames are length-prefixed JSON or raw
+# audio, decoded with json.loads into a fixed whitelist of error classes and capped in
+# size; a worker that hangs instead is killed after worker_timeout.
+#
+# Concurrency: one worker, one request at a time, serialized by the caller's lock.
+
+
+class WorkerCrashedError(SynthesisError):
+    """The synthesis worker died or sent garbage mid-request; a retry gets a fresh one."""
+
+
+class WorkerTimeoutError(SynthesisError):
+    """The synthesis worker did not answer within its deadline and was stopped."""
+
+
 #: Errors the worker may raise that the caller must see as themselves rather
-#: than as a generic failure (``ensure`` and the CLI branch on these). Anything
-#: not listed is rebuilt as :class:`SynthesisError`.
+#: than as a generic failure (``ensure``, the CLI and the HTTP service branch on
+#: these). Anything not listed is rebuilt as :class:`SynthesisError`.
 _ERROR_CLASSES = {
     cls.__name__: cls
     for cls in (
         SynthesisUnavailableError,
         SynthesisError,
         VoiceNotInstalledError,
+        VoiceUnavailableError,
         UnknownVoiceError,
         VoiceError,
         SysconTTSError,
@@ -121,14 +96,26 @@ _TAG_FATAL = b"F"     # payload is a UTF-8 message; the worker is giving up
 _LEN = struct.Struct(">I")
 
 #: Internal diagnostics. When ``SYSCON_TTS_WORKER_SELFTEST=1`` is set, a
-#: synthesis request for one of these exact texts makes the worker misbehave
-#: the way a native fault would -- :data:`_CRASH_SENTINEL` aborts (a segfault),
-#: :data:`_HANG_SENTINEL` blocks forever (an espeak-ng infinite loop). Both let
-#: the isolation and the timeout be verified on a host without Piper (and in CI
-#: on every platform). Never set in production; neither sentinel can occur in
-#: real alert text, which is validated Unicode without NULs.
+#: synthesis request for one of these exact texts makes the worker behave the
+#: way a native fault would -- :data:`_CRASH_SENTINEL` aborts (a segfault),
+#: :data:`_HANG_SENTINEL` blocks forever (an espeak-ng infinite loop) -- or
+#: succeed without Piper: :data:`_SILENCE_SENTINEL` answers a short silent WAV.
+#: They let the isolation and the timeouts be verified on a host without Piper
+#: (and in CI on every platform). Never set in production; no sentinel can occur
+#: in real alert text, which is validated Unicode without NULs.
 _CRASH_SENTINEL = "\x00syscon-tts-selftest-crash\x00"
 _HANG_SENTINEL = "\x00syscon-tts-selftest-hang\x00"
+_SILENCE_SENTINEL = "\x00syscon-tts-selftest-silence\x00"
+
+#: With the self-test on, seconds the worker waits before answering its first
+#: request, standing in for a cold load.
+_SELFTEST_FIRST_REQUEST_SECONDS_VARIABLE = "SYSCON_TTS_WORKER_SELFTEST_FIRST_REQUEST_SECONDS"
+
+#: Seconds the caller waits for the first reply of a newly started worker. That
+#: request pays the cold load: the Piper and onnxruntime imports, hashing the
+#: model, and for a Chinese voice the g2pW model and tokenizer. Later requests
+#: wait ``worker_timeout``.
+FIRST_LOAD_TIMEOUT = 60.0
 
 
 # -- framing ------------------------------------------------------------------
@@ -165,6 +152,25 @@ def _read_frame(stream, maxlen: int = _MAX_FRAME) -> bytes:
 # -- worker side (runs in the spawned interpreter) ----------------------------
 
 
+def _selftest_silence() -> bytes:
+    """A tenth of a second of 16-bit mono silence, the silence sentinel's answer."""
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(22050)
+        wav_file.writeframes(bytes(2 * 2205))
+    return buffer.getvalue()
+
+
+def _selftest_first_request_seconds() -> float:
+    """The self-test's stand-in for a cold load, in seconds; 0 when unset or not a number."""
+    try:
+        return max(0.0, float(os.environ.get(_SELFTEST_FIRST_REQUEST_SECONDS_VARIABLE, "0")))
+    except ValueError:
+        return 0.0
+
+
 def _serve(settings: Settings, read_stream, write_stream) -> None:
     """Serve synthesis requests until the request stream closes.
 
@@ -173,6 +179,8 @@ def _serve(settings: Settings, read_stream, write_stream) -> None:
     worker lifetime. Privilege was already dropped by the parent's exec.
     """
     selftest = os.environ.get("SYSCON_TTS_WORKER_SELFTEST") == "1"
+    first_request_delay = _selftest_first_request_seconds() if selftest else 0.0
+    is_first_request = True
     engine: Optional[TTSEngine] = None
 
     def _engine() -> TTSEngine:
@@ -183,6 +191,7 @@ def _serve(settings: Settings, read_stream, write_stream) -> None:
                 registry,
                 settings.max_loaded_voices,
                 threads=settings.threads,
+                data_dir=settings.data_dir,
             )
         return engine
 
@@ -213,6 +222,9 @@ def _serve(settings: Settings, read_stream, write_stream) -> None:
         op = request[0] if request else None
         if op == "stop":
             return
+        if is_first_request:
+            is_first_request = False
+            time.sleep(first_request_delay)
 
         if op == "synthesize":
             _, text, voice_id, speed, sentence_silence = request
@@ -222,6 +234,9 @@ def _serve(settings: Settings, read_stream, write_stream) -> None:
                 os.abort()
             if selftest and text == _HANG_SENTINEL:
                 threading.Event().wait()  # block forever, no busy loop
+            if selftest and text == _SILENCE_SENTINEL:
+                _reply(_TAG_OK_BYTES, _selftest_silence())
+                continue
             try:
                 audio = _engine().synthesize_wav(
                     text, voice_id, speed=speed, sentence_silence=sentence_silence
@@ -284,6 +299,8 @@ class WorkerEngine:
         self._proc: Optional[subprocess.Popen] = None
         self._replies: queue.Queue = queue.Queue()
         self._reader: Optional[threading.Thread] = None
+        # False until the current worker has answered once; its first request pays the cold load.
+        self._is_warm = False
         self._root_warned = False
         self._closed = False
 
@@ -310,22 +327,29 @@ class WorkerEngine:
         self._root_warned = True
 
     def _privilege_kwargs(self) -> dict:
-        """``Popen`` kwargs that drop the worker to ``worker_user`` at exec.
+        """``Popen`` kwargs that drop a root worker to ``worker_user`` at exec, else empty.
 
-        Only when we are root on POSIX and an account is configured. The OS
-        performs the drop before the worker's interpreter runs any of this
-        package's code, so there is no root window inside the worker. Empty
-        otherwise -- an already-unprivileged service, or a developer box, keeps
-        the current user, and Windows has no such mechanism.
+        An account that does not exist is :class:`SynthesisUnavailableError`, naming the setting.
         """
-        if not (self._user and os.name == "posix" and hasattr(os, "geteuid")):
+        # The OS drops privilege before the worker runs any of this package, so
+        # there is no root window inside it. An unprivileged service or a
+        # developer box keeps its user; Windows has no such mechanism.
+        can_drop_privilege = os.name == "posix" and hasattr(os, "geteuid")
+        if not (self._user and can_drop_privilege):
             return {}
         if os.geteuid() != 0:
             return {}
         import grp
         import pwd
 
-        pw = pwd.getpwnam(self._user)
+        try:
+            pw = pwd.getpwnam(self._user)
+        except KeyError:
+            raise SynthesisUnavailableError(
+                f"Synthesis is unavailable: SYSCON_TTS_WORKER_USER (worker_user) is "
+                f"'{self._user}', which is not an account on this host. Set it to an "
+                "existing account that can read the voices directory, or unset it."
+            ) from None
         groups = sorted({g.gr_gid for g in grp.getgrall() if self._user in g.gr_mem}
                         | {pw.pw_gid})
         return {"user": pw.pw_uid, "group": pw.pw_gid, "extra_groups": groups}
@@ -348,6 +372,7 @@ class WorkerEngine:
             **self._privilege_kwargs(),
         )
         self._proc = proc
+        self._is_warm = False
         self._replies = queue.Queue()
         self._reader = threading.Thread(
             target=self._reader_loop, args=(proc.stdout, self._replies),
@@ -444,40 +469,52 @@ class WorkerEngine:
         return f"the synthesis worker exited with status {code}"
 
     def _request(self, message):
-        """Send one request and return its result, isolating a worker crash.
+        """Send one request and return its result; a worker crash or hang is a ``SynthesisError``.
 
-        A crash (segfault, abort, OOM kill) ends the worker's stream; the reader
-        thread enqueues :data:`_EOF`, which becomes a :class:`SynthesisError`
-        and the worker is dropped so the next call respawns a clean one. A
-        worker that hangs rather than crashing is bounded by ``worker_timeout``
-        and killed. The reply is framed bytes decoded by :meth:`_decode_reply`;
-        nothing from the worker is ever unpickled.
+        A new worker's first reply waits :data:`FIRST_LOAD_TIMEOUT`, later ones ``worker_timeout``.
         """
+        # A crash ends the worker's stream, so the reader thread enqueues _EOF and
+        # the next call respawns a clean worker; a hang past the deadline is
+        # killed. Replies are framed bytes for _decode_reply, never unpickled.
         with self._lock:
             if self._closed:
                 raise SynthesizerClosedError(
                     "This synthesis engine has been closed; use the one that "
                     "replaced it."
                 )
-            self._ensure_worker()
+            try:
+                self._ensure_worker()
+            except OSError as error:
+                # A failed exec, or a worker that died before reading its
+                # settings (BrokenPipeError), is as retryable as a crash.
+                self._teardown()
+                raise WorkerCrashedError(
+                    f"Synthesis failed: the synthesis worker could not be started "
+                    f"({error}). Retry; if it persists, check the syscon-tts install."
+                ) from None
             try:
                 _write_frame(self._proc.stdin, json.dumps(message).encode("utf-8"))
             except OSError:
                 return self._crash_error()
 
+            deadline = self._timeout
+            if not self._is_warm:
+                deadline = max(FIRST_LOAD_TIMEOUT, self._timeout)
             try:
-                reply = self._replies.get(timeout=self._timeout)
+                reply = self._replies.get(timeout=deadline)
             except queue.Empty:
                 self._teardown()
-                raise SynthesisError(
+                raise WorkerTimeoutError(
                     f"Synthesis failed: the worker did not respond within "
-                    f"{self._timeout:g}s and was stopped. The text may have "
-                    "sent espeak-ng into a loop; the service survived it. "
-                    "Retry, or capture the text for the crash corpus."
+                    f"{deadline:g}s and was stopped. The text may have "
+                    "sent espeak-ng into a loop, or the voice took too long to "
+                    "load; the service survived it. Retry, or capture the text "
+                    "for the crash corpus."
                 ) from None
 
             if reply is _EOF:
                 return self._crash_error()
+            self._is_warm = True
             return self._decode_reply(reply)
 
     def _crash_error(self) -> None:
@@ -489,7 +526,7 @@ class WorkerEngine:
                 pass
         reason = self._exit_description()
         self._teardown()
-        raise SynthesisError(
+        raise WorkerCrashedError(
             f"Synthesis failed: {reason}. The text may have triggered an "
             "espeak-ng fault; the service survived it. Retry, or capture the "
             "text for the crash corpus."
@@ -507,7 +544,7 @@ class WorkerEngine:
             return payload
         if tag == _TAG_FATAL:
             self._teardown()
-            raise SynthesisError(
+            raise WorkerCrashedError(
                 f"Synthesis failed: {payload.decode('utf-8', 'replace')}"
             )
         # Parse first, raise after -- so a whitelisted error that is itself a
@@ -526,7 +563,7 @@ class WorkerEngine:
                     cls = _ERROR_CLASSES.get(name, SynthesisError)
                     raise cls(message)
         self._teardown()
-        raise SynthesisError("Synthesis failed: malformed reply from the worker.")
+        raise WorkerCrashedError("Synthesis failed: malformed reply from the worker.")
 
     # -- TTSEngine-compatible surface --------------------------------------
 

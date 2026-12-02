@@ -16,34 +16,27 @@ pip install -e ".[dev]"
 pytest
 ```
 
-This works on **Linux, Windows, and macOS**. Piper is platform-gated in
-`pyproject.toml`, so the install never fails on a machine it can't support —
-you simply get a package that can't synthesize. Check which mode you're in:
+This works on **Linux, Windows, and macOS**: `piper-tts` 1.8.0 is a plain
+dependency with wheels for all three, so every install can synthesize. Check
+an install with:
 
 ```bash
 syscon-tts doctor
 ```
 
-To exercise real synthesis you need Linux with Python 3.9–3.11:
+To exercise real synthesis, fetch one voice and render it, either directly or
+through the HTTP service PlantStar uses:
 
 ```bash
 syscon-tts download-voices en_us_kristin   # one voice is enough for a smoke test
-syscon-tts speak -v en_us_kristin -o /tmp/hi.wav "Hello"
+syscon-tts speak -v en_us_kristin -o hi.wav "Hello"
+syscon-tts serve --host 127.0.0.1 --port 5002   # then GET http://127.0.0.1:5002/health
 ```
 
-On Windows or macOS (no Piper), exercise the full alert pipeline against audio
-rendered on a Linux host. Generate it there with `syscon-tts alert` (not
-`speak`, and not a hand-made WAV): `alert` embeds the request fingerprint that
-the cache match checks, so the file replays as a cache hit. A plain WAV without
-that fingerprint is treated as a stale collision and re-rendered, which fails
-with `SynthesisUnavailableError` (exit 69) off Linux.
-
-```bash
-# On a Linux host, into a scratch alerts dir:
-SYSCON_TTS_ALERTS_DIR=./alerts syscon-tts alert "Machine four fault"
-# Copy that alerts dir to the Windows/macOS box, point SYSCON_TTS_ALERTS_DIR at
-# it, and the same `alert` text now resolves as a cache hit with no Piper.
-```
+Changing the HTTP service means changing its contract,
+[docs/HTTP_API.md](docs/HTTP_API.md), in the same pull request. A change that
+breaks a caller raises `API_VERSION` in `api.py`; new fields and new error
+codes do not.
 
 ## Running tests
 
@@ -52,15 +45,14 @@ pytest
 ruff check src tests     # ruff is in the [dev] extra; CI runs the same check
 ```
 
-The suite runs **without Piper and without voice models**, on every platform:
-`test_api.py` mocks the engine, `test_alerts.py` injects a fake one, and
-`test_engine.py` substitutes a fake `piper` module. Keep it that way — a green
-suite on a developer laptop is the point.
+The suite runs **without voice models**, on every platform: `test_api.py`
+injects a fake engine (and drives the real worker process for crashes and
+hangs), `test_alerts.py` injects a fake one, and `test_engine.py` substitutes a
+fake `piper` module. Keep it that way — a green suite on a developer laptop is
+the point.
 
-CI runs the same `pytest` on Linux (Python 3.9, 3.10, 3.11 and 3.12), Windows
-and macOS, and asserts that Piper's presence matches what the dependency
-marker intends for each platform. If you change that marker, expect the
-"Confirm Piper presence" step to tell you about it. It also runs a lint job
+CI runs the same `pytest` on Linux (Python 3.9 to 3.13), Windows and macOS,
+and asserts that `piper-tts` 1.8.0 imports on each of them. It also runs a lint job
 (`ruff check src tests`), builds the sdist and wheel and `twine check`s them,
 and smoke-tests `syscon-tts doctor` with no models installed, asserting it
 exits `1` — exit `0` there would mean the provisioning gate is broken. See
@@ -71,9 +63,10 @@ exits `1` — exit `0` there would mean the provisioning gate is broken. See
 - **Keep the interface adapters thin.** All synthesis logic lives in
   `engine.py`; all voice knowledge lives in `voices.py`. `api.py`, `cli.py`, and
   `alerts.py` are adapters — new behaviour usually belongs in the core.
-- **Only `engine.py` may import Piper, and only inside a function.** This is
-  what makes the package importable on Windows and macOS. A module-level
-  `import piper` anywhere breaks the cross-platform contract.
+- **Only `engine.py` may import Piper, and only inside a function.** Importing
+  the package then never loads the engine (or onnxruntime), and a host where
+  Piper cannot load still gets a clear `SynthesisUnavailableError` rather than
+  an `ImportError`.
 - **Never derive runtime paths from the source tree.** Everything resolves
   through `Settings` (`config.py`). `PACKAGE_DIR` is for bundled package data
   only — `site-packages` is not a writable data location.
@@ -109,30 +102,19 @@ stale file will be served.
 
 ## Adding a voice or language
 
-Voices are **data, not code** — no source changes required:
+Voices are **data, not code**, and `syscon-tts catalogue-add` writes them:
+it vets the model card's license, lineage and Piper version, downloads the
+files at a pinned commit, and records their checksums, sizes and credit.
+[docs/ADDING_VOICES.md](docs/ADDING_VOICES.md) is the step-by-step guide. Do
+not edit `src/syscon_tts/data/voices.json` entries by hand (removing a voice is
+the one exception, as that guide describes); the catalogue integrity tests in
+`tests/test_voices.py` check every entry.
 
-1. **Read the voice's `MODEL_CARD` first** and record its `license` verbatim in
-   the entry. PlantStar is sold, so the bundled catalogue carries only voices
-   whose upstream license permits commercial use (public domain, CC0,
-   Unlicense, CC BY). Piper's catalogue contains plenty that do not —
-   `en_US-ryan` and the `hfc_*` voices are CC BY-NC-SA, and `zh_CN-chaowen` is
-   fine-tuned from a non-commercial voice, so its lineage is restricted too.
-   Anything else must set `notes` explaining what is unresolved; the tests
-   enforce that, and `doctor` surfaces it to operators.
-2. Add an entry to [`src/syscon_tts/data/voices.json`](src/syscon_tts/data/voices.json)
-   with a unique `id` and the `model` / `config` filenames plus their
-   `model_url` / `config_url` from
-   [huggingface.co/rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices),
-   pinned to the same commit as the other entries (not `main`), and the
-   `model_sha256` / `config_sha256` of both files.
-   `test_every_catalogued_asset_is_pinned` fails without them.
-3. `syscon-tts download-voices <new_id>` (verifies the hashes).
-4. Verify with `syscon-tts list-voices` (shows `installed: yes`).
-
-**Never rename or remove a released id.** The APU stores the selected voice id
-in its settings table, so a rename silently breaks every site already using it;
+**Never rename a released id.** PlantStar stores the selected voice id, so a
+rename silently breaks every site already using it;
 `test_bundled_manifest_ids_are_stable_and_well_formed` guards this. Add a new
-entry instead.
+entry instead, or reuse an id with `catalogue-add --id` only to re-pin the same
+voice.
 
 A site that only wants a voice locally does not need a manifest change at all:
 dropping the `.onnx` + `.onnx.json` pair into the voices directory is enough
@@ -150,24 +132,24 @@ push a version tag and [`release.yml`](.github/workflows/release.yml) tests,
 builds and publishes. A local path with an API token, the same approach as
 `django-search-filter-sort`, remains for when CI is not an option.
 
-**Do not bump `piper-tts`** (exactly `1.2.0`) as part of a routine release.
-Later versions are GPL-3.0-or-later and 1.2.0's own phonemizer bundles
-GPL-3.0 espeak-ng; the distribution question is awaiting a legal decision.
-`test_piper_engine_stays_pinned_to_1_2_0` fails if the pin moves. See the
-README, "Engine licensing".
+**Do not bump `piper-tts`** (exactly `1.8.0`) as part of a routine release.
+Its API and its compiled-in espeak-ng move with it, so a new version is its own
+change, tested against real synthesis. `test_piper_pin_is_1_8_0` fails if the
+pin moves. syscon-tts is GPL-3.0-or-later because every install includes Piper
+and espeak-ng; see the README, "Engine licensing".
 
 ### Every release
 
-1. Bump `version` in `pyproject.toml` **and** `__version__` in
-   `src/syscon_tts/__init__.py`. `tests/test_config.py` fails if they disagree,
-   because only `pyproject.toml` drives the published distribution — a drift
-   would ship a package whose `--version` contradicts PyPI.
+1. Bump `__version__` in `src/syscon_tts/_version.py`, the one place the
+   version lives: `pyproject.toml` reads it at build time
+   (`[tool.setuptools.dynamic]`), and `tests/test_config.py` fails if anything
+   else records the number.
 2. Add a [`CHANGELOG.md`](CHANGELOG.md) entry for the version, with anything
    an integrator has to act on listed first.
 3. Merge to `main` with CI green.
 4. Tag that commit and push the tag:
    ```bash
-   git tag v0.0.5 && git push origin v0.0.5
+   git tag v1.0.0 && git push origin v1.0.0
    ```
 
 `release.yml` then runs the full CI matrix against the tagged commit (it calls
@@ -221,7 +203,7 @@ Do steps 1–3 of [Every release](#every-release) first, then:
 ```bash
 ./create_dist.sh
 ./upload_dist.sh
-git tag v0.0.5 && git push origin v0.0.5
+git tag v1.0.0 && git push origin v1.0.0
 ```
 
 Pushing the tag also triggers `release.yml`; its PyPI upload will then fail
@@ -252,7 +234,7 @@ interrupted part-way, run `./upload_dist.sh --skip-existing`.
 - Keep commits focused with clear messages (imperative mood, explain the *why*).
 - Run `pytest` and `ruff check src tests` before pushing.
 - Open a PR against `main`. CI must pass on every test-matrix entry (Linux
-  3.9–3.12, Windows, macOS), plus the lint and build jobs, before merge.
+  3.9–3.13, Windows, macOS), plus the lint and build jobs, before merge.
 - Update the relevant docs (`README.md`, `DEPLOY.md`, or
   `docs/ARCHITECTURE.md`) in the same PR when behaviour or interfaces change,
   and add a `CHANGELOG.md` line for anything a user or integrator would notice.
@@ -271,7 +253,10 @@ interrupted part-way, run `./upload_dist.sh --skip-existing`.
 | Voice lookup / install detection | `src/syscon_tts/voices.py` |
 | Model download behaviour | `src/syscon_tts/download.py` |
 | New setting / default | `src/syscon_tts/config.py` |
-| New voice / language | `src/syscon_tts/data/voices.json` (data only) |
-| Dependencies, extras, platform markers | `pyproject.toml` |
+| New voice / language | `syscon-tts catalogue-add` (writes `src/syscon_tts/data/voices.json`); see `docs/ADDING_VOICES.md` |
+| Catalogue rules (license allow-list, lineage, credits) | `src/syscon_tts/catalogue.py`, `src/syscon_tts/voices.py` |
+| Offline voice archives | `src/syscon_tts/voice_archive.py` |
+| Dependencies and extras | `pyproject.toml` |
+| HTTP API contract | `docs/HTTP_API.md` (with `src/syscon_tts/api.py`) |
 | Deployment / packaging | `systemd/`, `.github/workflows/`, `create_dist.sh`, `upload_dist.sh` |
 | Release notes | `CHANGELOG.md` |

@@ -1,6 +1,120 @@
 # Changelog
 
-## Unreleased
+## 1.0.0
+
+### Integrators must act
+
+- **syscon-tts is GPL-3.0-or-later.** Every install includes Piper and its
+  compiled-in espeak-ng, both GPL-3.0-or-later. Releases up to and including
+  0.1.4 were MIT and remain available under it. Whoever distributes syscon-tts
+  ships the GPL text and offers the corresponding source (README, "Engine
+  licensing").
+- **Piper 1.8.0 on every platform.** `piper-tts==1.8.0` is a plain dependency;
+  the `[piper]` extra is gone, and Python 3.9 to 3.13 is supported. `doctor`
+  now exits 1 whenever Piper or its espeak-ng cannot be imported, on every
+  platform.
+- **Programs use the HTTP service, not the library.** HTTP API version 1 is the
+  only supported way for another program to use syscon-tts; `docs/HTTP_API.md`
+  is its contract. Against 0.1.x:
+  - `/synthesize` returns WAV only (no `format`, no mp3), refuses text over
+    1,000 characters (`SYSCON_TTS_MAX_CHARS` now defaults to 1000 and can only
+    lower it), and refuses a voice held for license review;
+  - every error is `{code, detail}`; a missing voice is 409
+    `voice_not_installed` (was 503), and 503 now means only "retry":
+    `busy`, `worker_crashed`, `worker_timeout`;
+  - `/voices` returns the version 1 fields, `/health` adds `api_version`,
+    `addon_version`, `syscon_tts_version`, `piper_tts_version` and
+    `engine_license`, and `POST /voices/download` is new;
+  - a request body over 64 KiB is 413 `request_too_large`, and
+    `POST /voices/download` takes at most 1,000 ids (422 `invalid_request`);
+  - the first request a new synthesis worker answers may take up to 60
+    seconds while it loads the engine and the voice; later ones keep
+    `SYSCON_TTS_WORKER_TIMEOUT`;
+  - `serve` refuses a host that is not loopback unless `--allow-remote` is
+    given, and any `--workers` other than 1; the service always synthesizes in
+    the isolated worker, and on-disk discovery and `SYSCON_TTS_EXTRA_MANIFEST`
+    are off in it.
+- **The catalogue changed.**
+  - Removed: `fr_fr_siwis`, `de_de_thorsten` and `zh_cn_huayan`, all fine-tuned
+    from the research-only `en_US-lessac`. Mandarin is now `zh_cn_chaowen_medium`.
+  - Re-pinned under the same ids: `es_mx_ald` and `es_es_davefx` moved to
+    their 2026 retrains from the clean `rdh` base model (piper-voices
+    `4a409e3`). The lessac-lineage files sites have now count as not installed;
+    `download-voices` or an import replaces them.
+  - `DEFAULT_VOICE` is `en_us_libritts_high_p1422`, the US English language
+    default (was `en_us_kristin`).
+- **Installed means the checksum matches.** A voice file whose SHA-256 differs
+  from the catalogue counts as not installed everywhere: `/voices`, `/health`,
+  `list-voices`, synthesis, and `download-voices`, which now replaces such a
+  file instead of keeping it.
+- **Downloads and imports keep 2 GB free.** `download-voices`,
+  `POST /voices/download` (507) and `import-voices` refuse, writing nothing,
+  when less than 2,048 MB would stay free on the voices directory's filesystem.
+- **`SYSCON_TTS_DATA_DIR`** is new and is Piper's download directory; Chinese
+  voices read their g2pW model and tokenizer from it. It is never the current
+  directory.
+
+### Added
+
+- **The 1.0.0 voice catalogue**, 60 voices: the 40 libritts-high speakers the
+  first voice review approved (10 shown by default), norman, bryce, ljspeech
+  (medium and high), hifi_tts_92, kathleen, joe and mike (US English); cori
+  (medium and high), alba and Jenny (Dioco) (UK English); sharvard's two
+  speakers (Castilian Spanish); chaowen (Mandarin); and the kept kristin, john
+  and carlfm. Every voice outside the 40 libritts-high speakers is
+  `unverified` ("Not yet reviewed") until the second review pass.
+- **Catalogue fields** `speaker_id`, `review_status`, `is_shown_by_default`,
+  `is_language_default`, `model_size_bytes`, `config_size_bytes` and `credit`.
+  Each language has one language default, which `default_for_language()` (and
+  so a request by `language`) now prefers.
+- **`syscon-tts catalogue-add`** for developers: it vets a piper-voices voice
+  against the license allow-list, the refused lineages and the pinned Piper
+  version, and writes its entry, one per speaker from a voice review with
+  `--from-review`. See `docs/ADDING_VOICES.md`.
+- **`syscon-tts export-voices` and `import-voices`** carry voices to a site
+  with no internet. An import accepts only catalogued, not-held voices whose
+  files match their checksums, and refuses the whole archive otherwise.
+- **A license allow-list**: public domain, CC0, Unlicense, CC BY (any
+  version), CC BY-SA, Apache-2.0 and the named "Jenny (Dioco) licence". Voices
+  fine-tuned from `hifi_tts_92` also credit NVIDIA's Hi-Fi TTS dataset.
+- **Chinese support without runtime downloads.** Piper's g2pW download is
+  replaced by a check that never fetches; every g2pW and tokenizer file is
+  checked against the catalogue's checksums before a Chinese voice is built,
+  and the tokenizer is read only from that checked copy, offline.
+- **The engine on Piper 1.8.0:** `speaker_id` reaches synthesis, silence is
+  inserted between sentences, the model cache is keyed by model file so
+  speakers of one model share it, and a model whose file is replaced on disk
+  is reloaded.
+
+### Changed
+
+- `TTSEngine.loaded_voice_ids()` lists every voice that shares a resident
+  model.
+- The service hashes every installed voice once at startup, so the first
+  `/health` and `/voices` answer quickly, and removes partial downloads at
+  startup and before each download it runs.
+- `doctor` judges the host as the service does: catalogued voices only, the
+  data directory the service reads, and the Chinese support files, which fail
+  the gate for a site that announces in Chinese. For a requested Chinese
+  language it speaks a short sentence through the worker.
+- `doctor --quick` now skips the per-file checksum report and the worker
+  check; install state always checks checksums.
+- Downloads stop once more bytes arrive than the catalogue records, and an
+  `import-voices` archive that is truncated or damaged is refused, installing
+  nothing.
+- The library synthesizes in the isolated worker whenever `worker_isolation`
+  is on, even where Piper cannot load; the worker then answers
+  `SynthesisUnavailableError` itself. An unknown `SYSCON_TTS_WORKER_USER` is
+  `SynthesisUnavailableError` (501 `synthesis_unavailable` from the service)
+  rather than an unexpected fault.
+
+## 0.1.4
+
+- **Catalogue note only.** The lessac-lineage clearance of 0.1.3 stands for
+  now, with the formal sign-off from the licensing owner deferred. No voice or
+  code changed.
+
+## 0.1.3
 
 ### Integrators must act
 
@@ -31,7 +145,10 @@
   one. Retry on the replacement. A cache hit on a closed synthesizer is still
   returned, since it needs no engine.
 
-## 0.0.5
+## 0.1.1
+
+Prepared as 0.0.5, which was never released; it shipped as 0.1.1, after the
+0.1.0 upload that was published by mistake.
 
 ### Integrators must act
 
@@ -166,7 +283,9 @@
 - **`benchmark`** keeps every voice resident and samples RSS after a warm
   render, so the MEM column reflects the real ~139 MB/voice instead of ~0.
 
- `es_mx_ald` is now held for
+### Integrators must act (from 0.0.4)
+
+- **Mexican Spanish moved to an interim voice.** `es_mx_ald` is now held for
   license review (its model lineage traces to the research-only `en_US-lessac`,
   though its dataset is public domain), so `doctor` flags it and a bulk
   `download-voices` skips it. A new cleared voice, **`es_es_carlfm`** (Castilian,
@@ -243,7 +362,7 @@
   `syscon_tts` still receives everything.
 - Alert WAV modes are set through the open descriptor, not the path.
 - 0.1.0 was published to PyPI by mistake, with `__version__ = "0.0.4"`, and
-  should be yanked. 0.0.5 is the real successor to 0.0.4.
+  should be yanked.
 
 ### Release process
 

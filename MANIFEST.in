@@ -1,0 +1,6 @@
+# The source distribution is the corresponding source the PlantStar TTS add-on
+# ships, so it carries the whole test suite and the documentation too.
+include CHANGELOG.md CONTRIBUTING.md CONTRIBUTORS DEPLOY.md
+recursive-include docs *.md
+recursive-include systemd *.service
+recursive-include tests *.py
