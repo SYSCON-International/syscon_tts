@@ -9,7 +9,7 @@ import hashlib
 import os
 import threading
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 #: Read size for hashing; models are large, so read in one-megabyte chunks.
 _CHUNK_SIZE = 1024 * 1024
@@ -19,6 +19,9 @@ _FileKey = Tuple[int, int, int, int]
 
 _cache: Dict[str, Tuple[_FileKey, str]] = {}
 _cache_lock = threading.Lock()
+
+#: One lock per path, so concurrent requests hash a changed file once rather than once each.
+_path_locks: Dict[str, threading.Lock] = {}
 
 
 def file_sha256(path: Path) -> str:
@@ -35,17 +38,28 @@ def _file_key(status: os.stat_result) -> _FileKey:
     return (status.st_size, status.st_mtime_ns, status.st_ino, status.st_ctime_ns)
 
 
+def _cached_digest(path_string: str, key: _FileKey) -> Optional[str]:
+    with _cache_lock:
+        cached = _cache.get(path_string)
+    return cached[1] if cached is not None and cached[0] == key else None
+
+
 def cached_file_sha256(path: Path) -> str:
     """:func:`file_sha256`, reused while the file's size, mtime, inode and ctime are unchanged."""
     path_string = str(Path(path).resolve())
-    key = _file_key(Path(path).stat())
+    digest = _cached_digest(path_string, _file_key(Path(path).stat()))
+    if digest is not None:
+        return digest
     with _cache_lock:
-        cached = _cache.get(path_string)
-    if cached is not None and cached[0] == key:
-        return cached[1]
-    digest = file_sha256(path)
-    with _cache_lock:
-        _cache[path_string] = (key, digest)
+        path_lock = _path_locks.setdefault(path_string, threading.Lock())
+    with path_lock:
+        # Taken after the wait: another thread may have hashed the file meanwhile.
+        key = _file_key(Path(path).stat())
+        digest = _cached_digest(path_string, key)
+        if digest is None:
+            digest = file_sha256(path)
+            with _cache_lock:
+                _cache[path_string] = (key, digest)
     return digest
 
 

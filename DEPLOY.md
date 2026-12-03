@@ -172,7 +172,9 @@ The import:
 
 Any problem refuses the whole archive, a truncated or damaged copy included.
 The running service lists the new voices at once, and reloads a model whose
-file was replaced the next time it speaks with it.
+file was replaced the next time it speaks with it. It hashes the imported
+files once, on the first `/health` or `/voices` after the import, so that one
+request can take several seconds for a large archive.
 
 ---
 

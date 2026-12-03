@@ -172,8 +172,11 @@ request; a model it had loaded from a replaced file is evicted and reloaded.
   same file name (es_mx_ald, es_es_davefx moved from lessac-lineage files to
   clean retrains). Checking only presence would keep speaking the old file. The
   hash is cached by size, mtime, inode and ctime, so the check costs a `stat`
-  per request; the service hashes everything once at startup, and a file it
-  downloads or an import installs is remembered rather than read again.
+  per request. The service hashes everything once at startup and remembers a
+  file it downloads; a file `import-voices` installs (another process) is
+  hashed once by the first request that checks it, with concurrent requests
+  waiting for that one read. The worker keeps its own cache and hashes a model
+  once when it first loads it.
 - **A cold load gets a longer deadline.** A new worker's first request
   imports Piper and onnxruntime, and a voice's first synthesis in that worker
   hashes and loads the model and, for Chinese, g2pW and its tokenizer (Piper

@@ -40,9 +40,12 @@ as it finishes, with no restart. A voice is **installed** only when both of its
 files are present and match their catalogue SHA-256: a file left over from an
 earlier pin under the same name counts as not installed. Hashes are cached by
 file size, modification time, inode and change time; every installed voice is
-hashed once when the service starts, and a file the service downloads or an
-import installs is never read again to check it. A model the synthesis worker
-already loaded is reloaded when its file is replaced.
+hashed once when the service starts, and a file the service downloads is not
+read again to check it. A file an offline import installs is hashed once, by
+the first request that checks it, so the first `GET /health` or `GET /voices`
+after a large import can be slow. The synthesis worker hashes a model once
+when it first loads it, and reloads a model it already loaded when its file is
+replaced.
 
 ## Errors
 

@@ -1,7 +1,9 @@
+import concurrent.futures
 import hashlib
 import json
 import os
 import re
+import threading
 from collections import Counter
 from pathlib import Path
 
@@ -802,6 +804,32 @@ def test_a_file_replaced_under_the_same_size_and_mtime_is_hashed_again(tmp_path)
     assert replaced_status.st_mtime_ns == original_status.st_mtime_ns
     expected_sha256 = hashlib.sha256(b"replaced model").hexdigest()
     assert hashing.cached_file_sha256(model_path) == expected_sha256
+
+
+def test_concurrent_checks_of_an_unhashed_file_read_it_once(tmp_path, monkeypatch):
+    # /health and /voices pollers arriving together after an import must not each hash the models.
+    model_path = tmp_path / "m.onnx"
+    model_path.write_bytes(b"imported model")
+    real_file_sha256 = hashing.file_sha256
+    hashed_paths = []
+    first_hash_started = threading.Event()
+    release_first_hash = threading.Event()
+
+    def slow_file_sha256(path):
+        hashed_paths.append(path)
+        first_hash_started.set()
+        release_first_hash.wait(10)
+        return real_file_sha256(path)
+
+    monkeypatch.setattr(hashing, "file_sha256", slow_file_sha256)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(hashing.cached_file_sha256, model_path) for _ in range(4)]
+        assert first_hash_started.wait(10)
+        release_first_hash.set()
+        digests = [future.result(10) for future in futures]
+
+    assert digests == [hashlib.sha256(b"imported model").hexdigest()] * 4
+    assert len(hashed_paths) == 1
 
 
 def test_an_unpinned_voice_is_installed_when_its_files_are_present(tmp_path):
