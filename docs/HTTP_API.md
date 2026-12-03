@@ -74,7 +74,7 @@ on `detail`.
 | 501 | `synthesis_unavailable` | `/synthesize` | Piper cannot be loaded on this host, or the synthesis worker cannot be started as configured (`SYSCON_TTS_WORKER_USER` names an account that does not exist) | no |
 | 503 | `busy` | `/synthesize` | another synthesis is running; carries `Retry-After: 1` | **yes** |
 | 503 | `worker_crashed` | `/synthesize` | the synthesis worker process died during this request (for example an espeak-ng fault), or could not be started; the service survived it and the next request gets a fresh worker | **yes** |
-| 503 | `worker_timeout` | `/synthesize` | the synthesis worker did not answer in time and was stopped: within 60 seconds (or `SYSCON_TTS_WORKER_TIMEOUT`, if longer) for the first request a newly started worker answers, within `SYSCON_TTS_WORKER_TIMEOUT` seconds after that | **yes** |
+| 503 | `worker_timeout` | `/synthesize` | the synthesis worker did not answer in time and was stopped: within 60 seconds (or `SYSCON_TTS_WORKER_TIMEOUT`, if longer) for the first request a newly started worker answers and for a voice's first synthesis in that worker, within `SYSCON_TTS_WORKER_TIMEOUT` seconds otherwise | **yes** |
 | 507 | `insufficient_disk_space` | `/voices/download` | the download would leave less than 2,048 MB free on the voices directory's filesystem; nothing was queued. `detail` is "Not enough disk space to download {voices}: {needed} MB is needed, {free} MB is free, and 2048 MB must stay free." | no |
 
 **Retryable** means the same request may succeed if it is sent again. The
@@ -199,10 +199,12 @@ at once rather than queueing. A worker that hangs is stopped after
 20), so a caller's own timeout should be longer than that.
 
 The first request a newly started worker answers (after the service starts, or
-after a crash or a timeout replaced the worker) also loads the engine and the
-voice: Piper and onnxruntime, the model's checksum, and for a Chinese voice the
-g2pW model and tokenizer. That request is given 60 seconds instead (or
-`SYSCON_TTS_WORKER_TIMEOUT`, if that is longer). A caller
+after a crash or a timeout replaced the worker) also loads the engine: Piper
+and onnxruntime. A voice's first synthesis in that worker loads the voice: the
+model's checksum, and for a Chinese voice the g2pW model and tokenizer. So does
+the first synthesis with a voice the worker dropped to keep at most
+`SYSCON_TTS_MAX_LOADED_VOICES` loaded. Such a request is given 60 seconds
+instead (or `SYSCON_TTS_WORKER_TIMEOUT`, if that is longer). A caller
 that gives up sooner does not stop the load: the service finishes it, answers
 `busy` meanwhile, and the next request finds the worker ready.
 
@@ -250,8 +252,9 @@ contract a program should rely on.
   connection, a timeout or `status` other than `"ok"` as unavailable.
 - Use short timeouts for `/health` and `/voices` (PlantStar uses 2 seconds) and
   a `/synthesize` timeout longer than the service's worker timeout. The first
-  `/synthesize` after the service starts may take up to 60 seconds; giving up
-  on it early still leaves the worker loaded for the next request.
+  `/synthesize` after the service starts, and the first with each voice, may
+  take up to 60 seconds; giving up on it early still leaves the worker loaded
+  for the next request.
 - Read voices from `GET /voices` rather than keeping a copy of the catalogue:
   a syscon-tts upgrade can add voices, and the service decides what is
   installed.

@@ -120,7 +120,8 @@ def test_a_hung_worker_times_out_and_is_killed(tmp_path, monkeypatch):
     monkeypatch.setenv("SYSCON_TTS_WORKER_SELFTEST", "1")
     engine = WorkerEngine(_settings(tmp_path, worker_timeout=0.75))
     try:
-        engine.loaded_voice_ids()  # a warm worker: its first request has the longer deadline
+        # A warm worker that has spoken with the voice: a cold load has the longer deadline.
+        assert engine.synthesize_wav(_SILENCE_SENTINEL, "en_us_kristin").startswith(b"RIFF")
         with pytest.raises(WorkerTimeoutError) as excinfo:
             engine.synthesize_wav(_HANG_SENTINEL, "en_us_kristin")
         assert isinstance(excinfo.value, SynthesisError)
@@ -171,10 +172,43 @@ def test_later_requests_keep_the_worker_timeout(tmp_path, monkeypatch):
     engine = WorkerEngine(_settings(tmp_path, worker_timeout=0.75))
     try:
         assert engine.loaded_voice_ids() == []  # the first request warms the worker
+        # The first synthesis with a voice pays its load; later ones keep worker_timeout.
+        assert engine.synthesize_wav(_SILENCE_SENTINEL, "en_us_kristin").startswith(b"RIFF")
         started = time.monotonic()
         with pytest.raises(WorkerTimeoutError, match="within 0.75s"):
             engine.synthesize_wav(_HANG_SENTINEL, "en_us_kristin")
         assert time.monotonic() - started < 10
+    finally:
+        engine.close()
+
+
+def test_a_voice_new_to_a_warm_worker_gets_the_cold_load_deadline(tmp_path, monkeypatch):
+    # Piper loads a voice, and builds the Chinese phonemizer, on its first synthesis.
+    monkeypatch.setenv("SYSCON_TTS_WORKER_SELFTEST", "1")
+    monkeypatch.setattr(worker_mod, "FIRST_LOAD_TIMEOUT", 1.5)
+    engine = WorkerEngine(_settings(tmp_path, worker_timeout=0.5))
+    try:
+        assert engine.synthesize_wav(_SILENCE_SENTINEL, "en_us_kristin").startswith(b"RIFF")
+
+        with pytest.raises(WorkerTimeoutError, match="within 1.5s"):
+            engine.synthesize_wav(_HANG_SENTINEL, "zh_cn_chaowen_medium")
+    finally:
+        engine.close()
+
+
+def test_a_voice_past_the_loaded_voice_limit_gets_the_cold_load_deadline_again(
+    tmp_path, monkeypatch
+):
+    # The engine evicts the least recently used model past max_loaded_voices; its next use reloads.
+    monkeypatch.setenv("SYSCON_TTS_WORKER_SELFTEST", "1")
+    monkeypatch.setattr(worker_mod, "FIRST_LOAD_TIMEOUT", 1.5)
+    engine = WorkerEngine(_settings(tmp_path, worker_timeout=0.5, max_loaded_voices=1))
+    try:
+        assert engine.synthesize_wav(_SILENCE_SENTINEL, "en_us_kristin").startswith(b"RIFF")
+        assert engine.synthesize_wav(_SILENCE_SENTINEL, "es_mx_ald").startswith(b"RIFF")
+
+        with pytest.raises(WorkerTimeoutError, match="within 1.5s"):
+            engine.synthesize_wav(_HANG_SENTINEL, "en_us_kristin")
     finally:
         engine.close()
 

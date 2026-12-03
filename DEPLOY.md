@@ -271,9 +271,10 @@ worker of about 40 MB and `SYSCON_TTS_MAX_LOADED_VOICES` resident models; `2`
 covers a bilingual site.
 
 **The first synthesis.** A newly started worker's first request loads the
-engine and the voice (and, for a Chinese voice, the g2pW model and tokenizer),
-which takes far longer than a warm synthesis. It is given 60 seconds rather
-than `SYSCON_TTS_WORKER_TIMEOUT`; later requests keep the shorter limit.
+engine, and each voice's first synthesis in it loads the voice (and, for a
+Chinese voice, the g2pW model and tokenizer); both take far longer than a warm
+synthesis. They are given 60 seconds rather than `SYSCON_TTS_WORKER_TIMEOUT`;
+other requests keep the shorter limit.
 
 **Quality.** A `high` model (libritts-high, ljspeech-high, cori-high) is
 several times slower than a `medium` one. If a high voice's real-time factor

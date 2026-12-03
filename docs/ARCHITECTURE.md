@@ -94,7 +94,7 @@ flowchart TD
 | Component | File | Responsibility |
 |---|---|---|
 | **HTTP API** | `src/syscon_tts/api.py` | `create_app()` builds the FastAPI service: `/health`, `/voices`, `/synthesize`, `/voices/download`, errors as `{code, detail}`. Forces worker isolation on and discovery and the overlay off; refuses a body over 64 KiB. At startup removes orphaned partial downloads and hashes installed voices and the Chinese files. |
-| **Worker** | `src/syscon_tts/worker.py`, `_worker_entry.py` | `WorkerEngine` runs synthesis in a fresh `python -I` interpreter over length-framed JSON and raw audio (never pickle). A crash is `WorkerCrashedError`; a hang is `WorkerTimeoutError`, past `FIRST_LOAD_TIMEOUT` (60 s) for a new worker's first request, which pays the cold load, and past `worker_timeout` after that. The next request gets a fresh worker. An unknown `worker_user` is `SynthesisUnavailableError`. |
+| **Worker** | `src/syscon_tts/worker.py`, `_worker_entry.py` | `WorkerEngine` runs synthesis in a fresh `python -I` interpreter over length-framed JSON and raw audio (never pickle). A crash is `WorkerCrashedError`; a hang is `WorkerTimeoutError`, past `FIRST_LOAD_TIMEOUT` (60 s) for a request that pays a cold load (a new worker's first request, a voice's first synthesis in it), and past `worker_timeout` otherwise. The next request gets a fresh worker. An unknown `worker_user` is `SynthesisUnavailableError`. |
 | **Engine** | `src/syscon_tts/engine.py` | `TTSEngine`: lazy-loads Piper models into a bounded LRU cache keyed by model file, serializes synthesis per model, writes sentence chunks with silence between them, guards the Chinese path. The only component that imports Piper. |
 | **Voice registry** | `src/syscon_tts/voices.py` | Reads the catalogue (and, for the library, an overlay and discovered files) into `VoiceProfile`s; resolves voices by id or locale, language defaults first; decides install state (files present and matching their SHA-256); the license allow-list; `chinese_support_problem()`. |
 | **Hashing** | `src/syscon_tts/hashing.py` | SHA-256 of a file, cached per process by size, mtime, inode and ctime, so per-request install checks cost a `stat`; `remember()` records a file just hashed and renamed into place. |
@@ -174,12 +174,15 @@ request; a model it had loaded from a replaced file is evicted and reloaded.
   hash is cached by size, mtime, inode and ctime, so the check costs a `stat`
   per request; the service hashes everything once at startup, and a file it
   downloads or an import installs is remembered rather than read again.
-- **A cold worker gets a longer first deadline.** A new worker's first request
-  imports Piper and onnxruntime, hashes the model and, for Chinese, loads g2pW
-  and its tokenizer, which can take far longer than a warm synthesis. It waits
-  `FIRST_LOAD_TIMEOUT` (60 s) rather than `worker_timeout`, so a cold load is
-  never killed part way; a load that finishes after the caller gave up leaves a
-  warm worker for the next request.
+- **A cold load gets a longer deadline.** A new worker's first request
+  imports Piper and onnxruntime, and a voice's first synthesis in that worker
+  hashes and loads the model and, for Chinese, g2pW and its tokenizer (Piper
+  builds the Chinese phonemizer on first use, not at load). Either can take far
+  longer than a warm synthesis, so it waits `FIRST_LOAD_TIMEOUT` (60 s) rather
+  than `worker_timeout`. The caller tracks the voices the worker has spoken
+  with, capped at `max_loaded_voices` like the engine's model cache, so a voice
+  the engine may have evicted gets the long deadline again. A load that
+  finishes after the caller gave up leaves a warm worker for the next request.
 - **Model cache keyed by model file, evicted on change.** The 40 libritts-high
   speakers share one 137 MB model. A model whose file is replaced while the
   worker runs (an offline import) is evicted and reloaded, verified again.
@@ -297,7 +300,7 @@ syscon-tts -V list-voices
 | `/voices` shows a voice not installed although its files are there | A file does not match its catalogue checksum (an older pin, a damaged copy) | `syscon-tts doctor` names the file; `download-voices <id>` or an import replaces it |
 | Chinese voices `unavailable_reason` set | A g2pW or tokenizer file missing, changed or extra, or the wrong data dir | Check `SYSCON_TTS_DATA_DIR` and DEPLOY.md, section 4 |
 | `/synthesize` 409 `voice_not_installed` | The voice is not installed | Download or import it |
-| `/synthesize` 503 `worker_crashed` or `worker_timeout` | espeak-ng crashed or hung on this text, or a new worker's cold load took over 60 s | Retry once; capture the text for the worker tests |
+| `/synthesize` 503 `worker_crashed` or `worker_timeout` | espeak-ng crashed or hung on this text, or a cold load (a new worker, or a voice's first synthesis) took over 60 s | Retry once; capture the text for the worker tests |
 | `/voices/download` 507 | Less than 2,048 MB would stay free | Free disk space, or import fewer voices |
 | `import-voices` refused | An unknown, held, wrong-size or mismatched file | Re-export with the same syscon-tts release as the site |
 | `serve` exits 2 | A non-loopback host | Use `127.0.0.1`, or `--allow-remote` deliberately |

@@ -304,7 +304,7 @@ All optional; every one has a working default.
 | `SYSCON_TTS_PORT` | `5002` | HTTP service bind port |
 | `SYSCON_TTS_MAX_CHARS` | `1000` | Max text length per `/synthesize` request; can lower the 1,000-character limit, never raise it |
 | `SYSCON_TTS_MAX_CONCURRENT_SYNTHESIS` | `1` | `/synthesize` requests run at once with the in-process engine; with the worker (the service's normal case) it is always 1, and the rest get 503 `busy` |
-| `SYSCON_TTS_WORKER_TIMEOUT` | `30` | Seconds before a hung synthesis worker is stopped (503 `worker_timeout`); a new worker's first request, which loads the engine and the voice, gets 60 |
+| `SYSCON_TTS_WORKER_TIMEOUT` | `30` | Seconds before a hung synthesis worker is stopped (503 `worker_timeout`); a new worker's first request and each voice's first synthesis in it, which load the engine and the voice, get 60 |
 
 The platform data dir on Linux is `/var/lib/syscon-tts` whenever that
 directory exists — even if the current user cannot write to it, since models

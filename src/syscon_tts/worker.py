@@ -5,6 +5,7 @@ A crash becomes :class:`WorkerCrashedError`; a root caller drops the worker to `
 
 from __future__ import annotations
 
+import collections
 import io
 import json
 import logging
@@ -111,10 +112,11 @@ _SILENCE_SENTINEL = "\x00syscon-tts-selftest-silence\x00"
 #: request, standing in for a cold load.
 _SELFTEST_FIRST_REQUEST_SECONDS_VARIABLE = "SYSCON_TTS_WORKER_SELFTEST_FIRST_REQUEST_SECONDS"
 
-#: Seconds the caller waits for the first reply of a newly started worker. That
-#: request pays the cold load: the Piper and onnxruntime imports, hashing the
-#: model, and for a Chinese voice the g2pW model and tokenizer. Later requests
-#: wait ``worker_timeout``.
+#: Seconds the caller waits for a request that pays a cold load: a newly started
+#: worker's first reply (the Piper and onnxruntime imports), and a voice's first
+#: synthesis in that worker (hashing and loading the model, and for a Chinese
+#: voice the g2pW model and tokenizer, which Piper builds on first use). Other
+#: requests wait ``worker_timeout``.
 FIRST_LOAD_TIMEOUT = 60.0
 
 
@@ -301,6 +303,10 @@ class WorkerEngine:
         self._reader: Optional[threading.Thread] = None
         # False until the current worker has answered once; its first request pays the cold load.
         self._is_warm = False
+        # Voices the current worker has synthesized with, most recent last, capped like the
+        # engine's model cache: any other voice pays its own cold load.
+        self._spoken_voice_ids: collections.OrderedDict = collections.OrderedDict()
+        self._spoken_voice_limit = max(1, int(settings.max_loaded_voices))
         self._root_warned = False
         self._closed = False
 
@@ -373,6 +379,7 @@ class WorkerEngine:
         )
         self._proc = proc
         self._is_warm = False
+        self._spoken_voice_ids.clear()
         self._replies = queue.Queue()
         self._reader = threading.Thread(
             target=self._reader_loop, args=(proc.stdout, self._replies),
@@ -471,7 +478,7 @@ class WorkerEngine:
     def _request(self, message):
         """Send one request and return its result; a worker crash or hang is a ``SynthesisError``.
 
-        A new worker's first reply waits :data:`FIRST_LOAD_TIMEOUT`, later ones ``worker_timeout``.
+        A cold load waits :data:`FIRST_LOAD_TIMEOUT`, anything else ``worker_timeout``.
         """
         # A crash ends the worker's stream, so the reader thread enqueues _EOF and
         # the next call respawns a clean worker; a hang past the deadline is
@@ -497,8 +504,14 @@ class WorkerEngine:
             except OSError:
                 return self._crash_error()
 
+            # Only a synthesis proves a voice loaded: Piper builds the Chinese phonemizer on
+            # first use, not at load.
+            spoken_voice_id = message[2] if message[0] == "synthesize" else None
+            is_cold_load = not self._is_warm or (
+                spoken_voice_id is not None and spoken_voice_id not in self._spoken_voice_ids
+            )
             deadline = self._timeout
-            if not self._is_warm:
+            if is_cold_load:
                 deadline = max(FIRST_LOAD_TIMEOUT, self._timeout)
             try:
                 reply = self._replies.get(timeout=deadline)
@@ -515,7 +528,13 @@ class WorkerEngine:
             if reply is _EOF:
                 return self._crash_error()
             self._is_warm = True
-            return self._decode_reply(reply)
+            result = self._decode_reply(reply)
+            if spoken_voice_id is not None:
+                self._spoken_voice_ids[spoken_voice_id] = None
+                self._spoken_voice_ids.move_to_end(spoken_voice_id)
+                while len(self._spoken_voice_ids) > self._spoken_voice_limit:
+                    self._spoken_voice_ids.popitem(last=False)
+            return result
 
     def _crash_error(self) -> None:
         """Reap a dead worker and raise the standard crash ``SynthesisError``."""

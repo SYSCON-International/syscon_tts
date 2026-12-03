@@ -27,9 +27,9 @@
     `engine_license`, and `POST /voices/download` is new;
   - a request body over 64 KiB is 413 `request_too_large`, and
     `POST /voices/download` takes at most 1,000 ids (422 `invalid_request`);
-  - the first request a new synthesis worker answers may take up to 60
-    seconds while it loads the engine and the voice; later ones keep
-    `SYSCON_TTS_WORKER_TIMEOUT`;
+  - the first request a new synthesis worker answers, and a voice's first
+    synthesis in it, may take up to 60 seconds while the worker loads the
+    engine or the voice; other requests keep `SYSCON_TTS_WORKER_TIMEOUT`;
   - `serve` refuses a host that is not loopback unless `--allow-remote` is
     given, and any `--workers` other than 1; the service always synthesizes in
     the isolated worker, and on-disk discovery and `SYSCON_TTS_EXTRA_MANIFEST`
