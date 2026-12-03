@@ -1,46 +1,59 @@
-# Optional: the standalone HTTP server (`syscon-tts serve`).
+# Sample unit for the syscon-tts HTTP service (`syscon-tts serve`), for a host
+# that installs syscon-tts with pip.
 #
-# The APU does NOT need this. It imports syscon_tts in-process (see DEPLOY.md
-# section 2), so this unit is only for hosts that want the HTTP API for local
-# tools or smoke tests. /synthesize returns audio in the response body and
-# never writes to the alerts directory, so the service needs no write access
-# anywhere.
+# PlantStar does not use this file: its TTS add-on ships its own unit,
+# plantstar-tts.service, in the PlantStar package (deb_package_maker). This
+# sample follows the same design: the service runs as an unprivileged account,
+# answers on loopback only, reads its catalogue, models and Chinese support
+# files, and writes nothing but the voices directory, where POST
+# /voices/download installs voices. The synthesis worker it starts runs as the
+# same account, so no SYSCON_TTS_WORKER_USER is set.
 #
 # EDIT ME before installing: every path and the account below are
-# placeholders. Point ExecStart at the Python environment syscon-tts is
-# installed into on this host, and pick an unprivileged account that can read
-# the voices directory.
+# placeholders. Point ExecStart at the environment syscon-tts is installed
+# into, and create the account and directories first:
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin syscon-tts
+#   sudo install -d -o root -g root -m 755 /var/lib/syscon-tts /var/lib/syscon-tts/data
+#   sudo install -d -o syscon-tts -g syscon-tts -m 755 /var/lib/syscon-tts/voices
 
 [Unit]
-Description=Syscon TTS HTTP server (offline text-to-speech)
+Description=Syscon TTS HTTP service (offline text-to-speech)
 After=network.target
 
 [Service]
 Type=simple
-# EDIT ME: an unprivileged account that can read SYSCON_TTS_VOICES_DIR.
+# EDIT ME: an unprivileged account that owns the voices directory.
 User=syscon-tts
 Group=syscon-tts
 
-# Voice models are read from here. They live outside the APU tree: they are
-# large, immutable and re-downloadable, and anything under MEDIA_ROOT is
-# copied into every APU backup.
+# The data directory holds the Chinese support files (g2pW/ and huggingface/),
+# owned by root and only read by the service, so Piper can never download
+# into it. Voices live in their own directory, the one place the service writes.
+Environment=SYSCON_TTS_DATA_DIR=/var/lib/syscon-tts/data
 Environment=SYSCON_TTS_VOICES_DIR=/var/lib/syscon-tts/voices
-Environment=SYSCON_TTS_HOST=127.0.0.1
-Environment=SYSCON_TTS_PORT=5002
-Environment=SYSCON_TTS_DEFAULT_VOICE=en_us_kristin
-# Leave CPU for the rest of the host; see DEPLOY.md, "Tuning for the APU CPU".
-#Environment=SYSCON_TTS_THREADS=2
+# Leave CPU and memory for the rest of the host; see DEPLOY.md, "Tuning".
+Environment=SYSCON_TTS_THREADS=2
+Environment=SYSCON_TTS_MAX_LOADED_VOICES=2
+# Ends a hung synthesis before a caller's own timeout runs out.
+Environment=SYSCON_TTS_WORKER_TIMEOUT=20
+# The Chinese tokenizer is read only from the checked copy, with no network.
+Environment=HF_HOME=/var/lib/syscon-tts/data/huggingface
+Environment=HF_HUB_OFFLINE=1
+Environment=TRANSFORMERS_OFFLINE=1
 
 # EDIT ME: the syscon-tts entry point of the environment it was installed into.
-ExecStart=/opt/syscon-tts/.venv/bin/syscon-tts serve
+# serve refuses any host that is not loopback unless --allow-remote is given;
+# the service has no authentication.
+ExecStart=/opt/syscon-tts/venv/bin/syscon-tts serve --host 127.0.0.1 --port 5002
 Restart=on-failure
 RestartSec=3
 
-# Hardening: the server only reads models and answers on loopback.
+# Hardening: read-only everywhere except the voices directory.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+ReadWritePaths=/var/lib/syscon-tts/voices
 
 [Install]
 WantedBy=multi-user.target

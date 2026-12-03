@@ -1,55 +1,61 @@
-"""Command-line interface.
+"""Command-line interface (``syscon-tts``); downloads, exports and catalogue-add use the network.
 
-Usage examples::
-
-    syscon-tts doctor
-    syscon-tts download-voices                     # fetch the whole catalogue
-    syscon-tts download-voices --language es-mx    # or just one site's language
-    syscon-tts download-voices en_us_kristin       # or one named voice
-    syscon-tts list-voices
-    syscon-tts speak --voice en_us_kristin --output hello.wav "Hello from PlantStar"
-    syscon-tts alert --language es-mx "Presion de cavidad excedida en prensa 4."
-    syscon-tts serve --host 127.0.0.1 --port 5002
-    syscon-tts benchmark --threads 2
-
-Every command except ``download-voices`` runs fully offline. ``doctor``,
-``list-voices``, and cache hits from ``alert`` work on any platform; ``speak``,
-``benchmark`` and cache misses need Piper, and therefore Linux.
-
-Exit codes: 0 success, 1 failure, 2 usage error (argparse), and
-69 (``EX_UNAVAILABLE``) when ``alert`` needs to synthesize on a host that
-cannot run Piper -- distinct from 2 so provisioning scripts can tell a typo
-from a platform limitation.
+Exit codes: 0 success, 1 failure, 2 usage error or a refused ``serve`` host, 69 cannot synthesize.
 """
 
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import logging
 import platform
 import shutil
 import sys
 from pathlib import Path
+from typing import Optional
 
 from . import __version__, tempfiles
 from .alerts import AlertSynthesizer, InvalidAlertNameError, resolve_voice_id
-from .config import load_settings, resolve_data_dir
+from .catalogue import REJECTED_REVIEW_STATUS, add_voice
+from .config import data_dir_reason, load_settings
 from .download import DownloadError, download_voices, verify_voice
-from .engine import SynthesisError, SynthesisUnavailableError, TTSEngine, piper_available
+from .engine import (
+    SynthesisError,
+    SynthesisUnavailableError,
+    TTSEngine,
+    piper_available,
+    piper_unavailable_reason,
+)
 from .errors import SysconTTSError
-from .voices import UnknownVoiceError, VoiceError, VoiceRegistry, normalize_language
+from .voice_archive import export_voices, import_voices
+from .voices import (
+    REVIEW_STATUSES,
+    UnknownVoiceError,
+    VoiceError,
+    VoiceRegistry,
+    chinese_support_problem,
+    normalize_language,
+    primary_language,
+)
 
 #: ``alert`` could not synthesize because this host cannot run Piper.
-#: sysexits.h's EX_UNAVAILABLE; argparse already owns 2.
+#: sysexits.h's EX_UNAVAILABLE; argparse already owns 2, and a provisioning
+#: script must tell a typo from a broken install.
 EXIT_UNAVAILABLE = 69
+
+#: What ``doctor`` speaks to probe a Chinese voice: "Hello." in Mandarin.
+CHINESE_PROBE_TEXT = "你好。"
 
 
 def _build_registry_and_engine(threads=None):
     settings = load_settings(threads=threads)
     registry = VoiceRegistry.from_settings(settings)
     engine = TTSEngine(
-        registry, settings.max_loaded_voices, threads=settings.threads
+        registry,
+        settings.max_loaded_voices,
+        threads=settings.threads,
+        data_dir=settings.data_dir,
     )
     return settings, registry, engine
 
@@ -59,30 +65,36 @@ def _installed_voice(registry: VoiceRegistry, voice_id: str) -> bool:
     return registry.has(voice_id) and registry.is_installed(registry.get(voice_id))
 
 
-def _check_worker(settings, voice_id: str) -> list:
-    """Load one voice through a real worker; return any problem it surfaces.
+def _check_worker(settings, voice_id: str, text: Optional[str] = None) -> list:
+    """Load one voice through a real worker, or speak ``text`` with it; return any problem.
 
-    This is what catches a ``worker_user`` typo or an account that cannot read
-    the voices directory: the model is installed, but the worker -- which runs
-    as that account -- cannot load it, so every announcement would fail while a
-    cheaper check said "Ready."
+    Catches what a cheaper check misses, such as a worker account that cannot read the voices.
     """
     from .worker import WorkerEngine
 
     engine = WorkerEngine(settings)
     try:
-        engine.preload(voice_id)
+        if text:
+            engine.synthesize_wav(text, voice_id)
+        else:
+            engine.preload(voice_id)
         return []
     except Exception as exc:  # noqa: BLE001 - any worker failure is a problem
         who = settings.worker_user or "the current user"
+        action = "speak with" if text else "load"
         return [
-            f"The synthesis worker (running as {who}) could not load installed "
+            f"The synthesis worker (running as {who}) could not {action} installed "
             f"voice '{voice_id}': {exc}. Check that SYSCON_TTS_WORKER_USER names "
             f"an account that exists and can read {settings.voices_dir} (models "
             "must be group- or world-readable for it)."
         ]
     finally:
         engine.close()
+
+
+def _is_chinese_voice(registry: VoiceRegistry, voice_id: str) -> bool:
+    """True for a catalogued voice that speaks Chinese."""
+    return registry.has(voice_id) and primary_language(registry.get(voice_id).language) == "zh"
 
 
 def _cmd_list_voices(args: argparse.Namespace) -> int:
@@ -120,16 +132,15 @@ def _cmd_list_voices(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    """Report whether this machine can generate audio, and why not if it can't."""
+    """Report whether the HTTP service can speak on this machine, and why not if it can't."""
     settings = load_settings()
     print(f"syscon-tts {__version__}")
     print(f"  platform          {platform.system()} {platform.machine()}")
     print(f"  python            {platform.python_version()}")
     print(f"  manifest          {settings.voices_manifest}")
     if settings.extra_manifest:
-        print(f"  extra manifest    {settings.extra_manifest}")
-    data_dir, data_dir_reason = resolve_data_dir()
-    print(f"  data dir          {data_dir} ({data_dir_reason})")
+        print(f"  extra manifest    {settings.extra_manifest} (the HTTP service ignores it)")
+    print(f"  data dir          {settings.data_dir} ({data_dir_reason()})")
     print(f"  voices dir        {settings.voices_dir}")
     print(f"  alerts dir        {settings.alerts_dir}")
     print(f"  audio file mode   {settings.file_mode:04o}")
@@ -145,19 +156,14 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  worker timeout    {settings.worker_timeout:g}s")
 
     try:
-        registry = VoiceRegistry.from_settings(settings)
+        # The catalogue alone, as the HTTP service offers it: no overlay, no dropped-in models.
+        registry = _service_registry(settings)
     except VoiceError as exc:
         print(f"\nERROR: {exc}", file=sys.stderr)
         return 1
 
     installed = registry.installed()
     print(f"  voices installed  {len(installed)}/{len(registry.all())}")
-    discovered = [p for p in installed if p.source == "disk"]
-    if discovered:
-        print(
-            f"  found on disk     {len(discovered)} "
-            f"({', '.join(p.id for p in discovered)})"
-        )
     print(f"  default voice     {settings.default_voice}")
     for language, voice_id in sorted(settings.default_voices.items()):
         print(f"    {language:<8} {voice_id}")
@@ -190,7 +196,25 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             "remove them."
         )
 
-    for voice_id in [settings.default_voice, *settings.default_voices.values()]:
+    # The service checks the Chinese support files before it lists or speaks a
+    # Chinese voice; a site that never announces in Chinese only needs telling.
+    configured_voice_ids = [settings.default_voice, *settings.default_voices.values()]
+    requested_languages = getattr(args, "language", None) or []
+    is_chinese_requested = any(primary_language(code) == "zh" for code in requested_languages)
+    is_chinese_configured = any(
+        _is_chinese_voice(registry, voice_id) for voice_id in configured_voice_ids
+    )
+    is_chinese_spoken = is_chinese_requested or is_chinese_configured
+    chinese_problem = chinese_support_problem(registry.chinese_support, settings.data_dir)
+    if chinese_problem and is_chinese_spoken:
+        problems.append(f"Chinese voices are unavailable: {chinese_problem}")
+    elif chinese_problem and any(_is_chinese_voice(registry, p.id) for p in registry.all()):
+        print(
+            f"\nNote: Chinese voices are unavailable: {chinese_problem} Only a site "
+            "that announces in Chinese needs the Chinese support files."
+        )
+
+    for voice_id in configured_voice_ids:
         if not registry.has(voice_id):
             problems.append(
                 f"Configured voice '{voice_id}' is not in the catalogue. "
@@ -213,7 +237,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     # (resolve_voice_id): a configured per-language default wins over the
     # catalogue, so a site on the interim es-MX voice is checked against that
     # voice, not the catalogue's native one.
-    for language in getattr(args, "language", None) or []:
+    chinese_probe_ids = []
+    for language in requested_languages:
         wanted = normalize_language(language)
         intended = settings.default_voices.get(wanted)
         if not intended:
@@ -236,28 +261,26 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 f"not installed. Run 'syscon-tts download-voices {intended}' -- "
                 "otherwise this locale announces in the fallback voice."
             )
+        elif _is_chinese_voice(registry, intended):
+            chinese_probe_ids.append(intended)
     if not has_piper:
-        if platform.system() == "Linux":
-            problems.append(
-                "Piper is missing on a Linux host. Reinstall with "
-                "'pip install syscon-tts[piper]' using Python 3.9-3.11."
-            )
-        else:
-            print(
-                f"\nNote: {platform.system()} cannot generate audio -- Piper ships "
-                "Linux-only wheels. Previously generated WAVs still play and serve "
-                "normally from the alerts directory."
-            )
+        problems.append(piper_unavailable_reason())
+    if not args.quick:
+        # A present file that differs from the pinned one counts as not
+        # installed; say which file, so the operator knows to re-fetch it.
+        # Speakers sharing one model (libritts-high) are reported once.
+        checked_file_pairs = set()
+        for profile in registry.all():
+            file_pair = (profile.model, profile.config)
+            is_unchecked = file_pair not in checked_file_pairs
+            checked_file_pairs.add(file_pair)
+            is_mismatched = registry.files_present(profile) and not registry.is_installed(profile)
+            if is_unchecked and is_mismatched:
+                problems.extend(verify_voice(profile, settings.voices_dir))
     if not installed:
         problems.append(
-            "No voice models on disk. Run 'syscon-tts download-voices'."
+            "No voice models on disk that match the catalogue. Run 'syscon-tts download-voices'."
         )
-    elif not args.quick:
-        # Hashing ~60 MB per voice takes a moment, but this is the provisioning
-        # gate: a model that differs from the pinned one changes how a voice id
-        # sounds, or is something else entirely.
-        for profile in installed:
-            problems.extend(verify_voice(profile, settings.voices_dir))
 
     # Exercise the real worker. A typo in worker_user, or an account that
     # cannot read the voices directory, makes every announcement fail even
@@ -265,19 +288,20 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     # the worker just cannot reach them. Only meaningful with Piper, an
     # installed voice to load, and isolation on; and the drop to worker_user is
     # only exercised when doctor itself runs as root (as it does on the APU).
-    if (
-        not args.quick
-        and settings.worker_isolation
-        and has_piper
-        and installed
-        and not problems
-    ):
+    # A Chinese voice builds its g2pW model and tokenizer only to speak, so a
+    # requested Chinese language is probed by speaking.
+    can_check_worker = settings.worker_isolation and has_piper
+    is_ready_to_check = bool(installed) and not problems
+    is_worker_check_due = not args.quick and is_ready_to_check
+    if can_check_worker and is_worker_check_due:
         probe = (
             settings.default_voice
             if _installed_voice(registry, settings.default_voice)
             else installed[0].id
         )
         problems.extend(_check_worker(settings, probe))
+        for voice_id in chinese_probe_ids:
+            problems.extend(_check_worker(settings, voice_id, CHINESE_PROBE_TEXT))
 
     if problems:
         # stdout is block-buffered when piped while stderr is not, so the
@@ -311,6 +335,66 @@ def _cmd_download_voices(args: argparse.Namespace) -> int:
     fetched = sum(1 for r in results if not r.skipped)
     total_mb = sum(r.size for r in results if not r.skipped) / (1024 * 1024)
     print(f"Done. {fetched} file(s) downloaded ({total_mb:.1f} MB).")
+    return 0
+
+
+def _service_registry(settings) -> VoiceRegistry:
+    """The catalogue the HTTP service offers: no overlay and no discovered voices."""
+    return VoiceRegistry.from_manifest(
+        settings.voices_manifest, settings.voices_dir, discover=False
+    )
+
+
+def _cmd_catalogue_add(args: argparse.Namespace) -> int:
+    addition = add_voice(
+        args.key,
+        args.revision,
+        Path(args.catalogue) if args.catalogue else None,
+        speaker_ids=args.speaker_ids or (),
+        review_status=args.review_status,
+        is_shown_by_default=args.shown_by_default,
+        is_language_default=args.language_default,
+        is_license_review_required=args.license_review_required,
+        review_path=Path(args.from_review) if args.from_review else None,
+        voice_id=args.voice_id,
+        name=args.name,
+        gender=args.gender,
+        dataset_credit=args.dataset_credit,
+        notes=args.notes,
+        lineage_cleared=args.lineage_cleared,
+        download_dir=Path(args.download_dir) if args.download_dir else None,
+    )
+    print(addition.summary)
+    return 0
+
+
+def _cmd_export_voices(args: argparse.Namespace) -> int:
+    settings = load_settings()
+    file_names = export_voices(
+        _service_registry(settings),
+        args.voice_ids,
+        Path(args.output),
+        accept_license=args.accept_license,
+        on_progress=print,
+    )
+    print(f"Wrote {len(file_names)} file(s) to {args.output}.")
+    return 0
+
+
+def _cmd_import_voices(args: argparse.Namespace) -> int:
+    settings = load_settings()
+    print(f"Importing into {settings.voices_dir}")
+    imported_ids = import_voices(
+        _service_registry(settings),
+        Path(args.archive),
+        settings.voices_dir,
+        accept_license=args.accept_license,
+        on_progress=print,
+    )
+    print(
+        f"Installed {len(imported_ids)} voice(s): {', '.join(imported_ids) or 'none'}. "
+        "The running service lists them at once and reloads a replaced model on its next use."
+    )
     return 0
 
 
@@ -372,7 +456,38 @@ def _cmd_alert(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_loopback_host(host: str) -> bool:
+    """True for ``localhost`` and any loopback address (127.0.0.0/8, ::1)."""
+    if host.strip().lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip()).is_loopback
+    except ValueError:
+        return False
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
+    settings = load_settings()
+    host = args.host or settings.host
+    port = args.port or settings.port
+    is_refused_host = not _is_loopback_host(host) and not args.allow_remote
+    if is_refused_host:
+        # The service has no authentication, so off loopback anyone on the
+        # network could synthesize and start voice downloads.
+        print(
+            f"error: refusing to bind {host}: it is not a loopback address and "
+            "the HTTP service has no authentication. Pass --allow-remote to "
+            "bind it anyway.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.workers != 1:
+        print(
+            f"error: --workers {args.workers} is not supported: the service runs as a "
+            "single process, because voice download progress lives in that process.",
+            file=sys.stderr,
+        )
+        return 2
     try:
         import uvicorn
     except ImportError:
@@ -382,9 +497,6 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    settings = load_settings()
-    host = args.host or settings.host
-    port = args.port or settings.port
     print(f"Starting Syscon TTS on http://{host}:{port}")
     # A factory rather than a module-level app: importing syscon_tts.api must
     # not read the environment or touch the voices directory.
@@ -418,7 +530,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     # whole point of this command is the per-voice cost, so nothing may evict.
     engine = TTSEngine(
         registry, max_loaded_voices=max(len(requested), settings.max_loaded_voices),
-        threads=settings.threads,
+        threads=settings.threads, data_dir=settings.data_dir,
     )
 
     results = []
@@ -459,8 +571,8 @@ def build_parser() -> argparse.ArgumentParser:
         "doctor", help="Report platform, Piper, and voice-model status."
     )
     p_doctor.add_argument("--quick", action="store_true",
-                          help="Skip checking installed models against their "
-                               "pinned SHA-256.")
+                          help="Skip the per-file report on models that do not match "
+                               "their pinned SHA-256, and the worker check.")
     p_doctor.add_argument("-l", "--language", action="append", metavar="CODE",
                           help="Also require an installed voice for this locale "
                                "(e.g. es-mx). Repeatable. A site that announces "
@@ -486,6 +598,71 @@ def build_parser() -> argparse.ArgumentParser:
                       help="Also fetch voices whose license needs review "
                            "(see 'doctor'); confirms someone has cleared it.")
     p_dl.set_defaults(func=_cmd_download_voices)
+
+    p_export = sub.add_parser(
+        "export-voices",
+        help="Download catalogued voices, check them and pack them for an offline site.",
+    )
+    p_export.add_argument("voice_ids", nargs="+", help="Voice ids to export.")
+    p_export.add_argument("-o", "--output", required=True, help="The .tar file to write.")
+    p_export.add_argument("--accept-license", action="store_true",
+                          help="Also export voices held for license review.")
+    p_export.set_defaults(func=_cmd_export_voices)
+
+    p_import = sub.add_parser(
+        "import-voices",
+        help="Install the voices in an export-voices archive, checking every file first.",
+    )
+    p_import.add_argument("archive", help="The .tar file export-voices wrote.")
+    p_import.add_argument("--accept-license", action="store_true",
+                          help="Also install voices held for license review.")
+    p_import.set_defaults(func=_cmd_import_voices)
+
+    p_catalogue = sub.add_parser(
+        "catalogue-add",
+        help="Developers: vet a piper-voices voice and write its entry into voices.json.",
+    )
+    p_catalogue.add_argument("key", help="piper-voices key, e.g. en_US-libritts-high.")
+    p_catalogue.add_argument("--revision", required=True,
+                             help="Full 40-character piper-voices commit to pin.")
+    p_catalogue.add_argument("--speaker-id", dest="speaker_ids", type=int, action="append",
+                             help="Speaker of a multi-speaker model; one entry each. "
+                                  "Repeatable.")
+    p_catalogue.add_argument("--from-review", metavar="VOICE_SELECTION_JSON",
+                             help="One entry per speaker the voice review offers; replaces "
+                                  "the model's earlier entries.")
+    p_catalogue.add_argument("--review-status",
+                             choices=[*REVIEW_STATUSES, REJECTED_REVIEW_STATUS],
+                             help="approved or unverified (rejected is refused). Default: the "
+                                  "re-pinned entry's, else unverified.")
+    p_catalogue.add_argument("--shown-by-default", action=argparse.BooleanOptionalAction,
+                             help="List the voice for every site without turning it on. "
+                                  "Default: the re-pinned entry's, else shown.")
+    p_catalogue.add_argument("--language-default", action=argparse.BooleanOptionalAction,
+                             help="Make it its language's default voice (with --from-review, "
+                                  "the review's default speaker). Each language needs exactly "
+                                  "one. Default: the re-pinned entry's, else no.")
+    p_catalogue.add_argument("--license-review-required", action="store_true",
+                             help="Write the entry held: never downloaded or spoken until "
+                                  "legal clears it.")
+    p_catalogue.add_argument("--lineage-cleared", metavar="REASON",
+                             help="A person reviewed a lineage that cannot be traced to a voice "
+                                  "trained from scratch; recorded in the entry. Never clears a "
+                                  "refused lineage.")
+    p_catalogue.add_argument("--id", dest="voice_id",
+                             help="Catalogue id (default: from the key). Reuse an id to "
+                                  "re-pin its entry.")
+    p_catalogue.add_argument("--name", help="The voice's name, without the language.")
+    p_catalogue.add_argument("--gender", choices=["female", "male", "unspecified"])
+    p_catalogue.add_argument("--dataset-credit",
+                             help="How the credit line names the dataset.")
+    p_catalogue.add_argument("--notes", help="Notes for reviewers, kept in the entry.")
+    p_catalogue.add_argument("--catalogue",
+                             help="voices.json to write (default: the source tree's).")
+    p_catalogue.add_argument("--download-dir",
+                             help="Keep the downloaded files here (default: a temporary "
+                                  "directory).")
+    p_catalogue.set_defaults(func=_cmd_catalogue_add)
 
     p_speak = sub.add_parser("speak", help="Synthesize text to an audio file.")
     p_speak.add_argument("text", nargs="?", help="Text to speak.")
@@ -519,10 +696,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_alert.set_defaults(func=_cmd_alert)
 
     p_serve = sub.add_parser("serve", help="Run the HTTP API server.")
-    p_serve.add_argument("--host", help="Bind host (default from config).")
+    p_serve.add_argument("--host", help="Bind host (default from config); must be loopback "
+                                        "unless --allow-remote is given.")
+    p_serve.add_argument("--allow-remote", action="store_true",
+                         help="Allow a non-loopback --host. The service has no "
+                              "authentication, so anyone who can reach it can use it.")
     p_serve.add_argument("--port", type=int, help="Bind port (default from config).")
     p_serve.add_argument("--workers", type=int, default=1,
-                         help="Number of worker processes.")
+                         help="Number of service processes; only 1 is supported, since "
+                              "voice download progress lives in the service process.")
     p_serve.set_defaults(func=_cmd_serve)
 
     p_bench = sub.add_parser(

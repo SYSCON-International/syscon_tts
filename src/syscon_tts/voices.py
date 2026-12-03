@@ -1,26 +1,6 @@
-"""Voice-profile registry.
+"""Voice-profile registry: the bundled catalogue, an optional overlay, and models found on disk.
 
-A voice profile is one selectable voice, backed by a Piper ``.onnx`` model and
-its ``.onnx.json`` config. Profiles come from two places:
-
-* the **manifest** -- a curated catalogue shipped inside the wheel
-  (``syscon_tts/data/voices.json``), whose entries carry download URLs so
-  ``syscon-tts download-voices`` can fetch them. A site can layer its own
-  manifest on top (``SYSCON_TTS_EXTRA_MANIFEST``) to add or replace entries
-  without forking the packaged file.
-* **discovery** -- any ``.onnx``/``.onnx.json`` pair sitting in the voices
-  directory that no manifest entry claims. This is what makes a deployment's
-  voice set its own: drop in a model from
-  <https://huggingface.co/rhasspy/piper-voices> (or one you trained) and it is
-  selectable the next time a registry is built, with no new release of this
-  package. The CLI builds one per command, so it sees the file at once; a
-  long-running process (the APU, the HTTP server) needs a restart.
-
-Voice ids are a durable contract -- the APU stores the selected id in its
-settings table -- so ids in the manifest must never be renamed once released.
-
-Reading the manifest never touches the model files, so this module imports and
-works on every platform regardless of whether Piper is installed.
+Voice ids are a durable contract (PlantStar stores them), so a released id is never renamed.
 """
 
 from __future__ import annotations
@@ -32,9 +12,10 @@ import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
 
 from .errors import SysconTTSError
+from .hashing import cached_file_sha256
 
 if TYPE_CHECKING:  # config imports this module, so only for annotations
     from .config import Settings
@@ -63,6 +44,10 @@ _LANGUAGE_ALIASES = {
 #: Piper's quality tiers, largest first.
 QUALITY_ORDER = ("high", "medium", "low", "x_low")
 
+#: The one custom license the catalogue accepts: the Jenny dataset's, which
+#: requires the voice to be named "Jenny (Dioco)" where it is listed.
+JENNY_DIOCO_LICENSE = "Jenny (Dioco) licence"
+
 #: Upstream license strings that clear a voice for use in a product we sell,
 #: in the form :func:`license_key` produces. ``site supplied`` covers voices
 #: discovered on disk: whoever put the file there made that call, and
@@ -78,10 +63,19 @@ PERMISSIVE_LICENSES = frozenset(
         "unlicense",
         "the unlicense",
         "unlicense.org",
-        "cc by 4.0",
-        "creativecommons.org/licenses/by/4.0",
+        "apache 2.0",
+        "apache license 2.0",
+        "jenny (dioco) licence",
         "site supplied",
     }
+)
+
+#: CC BY and CC BY-SA of any version, as words or as a license URL (a national port included).
+#: NC and ND never match, so they stay held.
+_ALLOWED_LICENSE_PATTERNS = (
+    re.compile(r"cc by( sa)? \d(\.\d)?"),
+    re.compile(r"creativecommons\.org/licenses/by(-sa)?/\d\.\d(/[a-z]{2})?"),
+    re.compile(r"apache\.org/licenses/license-2\.0"),
 )
 
 
@@ -98,6 +92,13 @@ def license_key(text: str) -> str:
     if "/" not in key:  # leave URL paths alone; they use '-' meaningfully
         key = re.sub(r"[-_\s]+", " ", key)
     return key
+
+
+def is_license_allowed(text: str) -> bool:
+    """True for a license on the allow-list, which clears a voice for a product we sell."""
+    key = license_key(text)
+    is_listed = key in PERMISSIVE_LICENSES
+    return is_listed or any(pattern.fullmatch(key) for pattern in _ALLOWED_LICENSE_PATTERNS)
 
 
 def _is_script(subtag: str) -> bool:
@@ -140,6 +141,25 @@ class UnknownVoiceError(VoiceError):
 
 class VoiceNotInstalledError(VoiceError):
     """Voice is in the manifest but its model files are not on disk."""
+
+
+class VoiceUnavailableError(VoiceError):
+    """Voice is installed but cannot be spoken on this host; the message says why."""
+
+
+#: Review states a catalogued voice may carry. A rejected voice is never
+#: catalogued, so "rejected" is refused when the manifest is read.
+REVIEW_STATUSES = ("approved", "unverified")
+
+#: Directory under the data directory holding Piper's g2pW model for Chinese.
+G2PW_DIRECTORY_NAME = "g2pW"
+
+#: Hugging Face home under the data directory, and the tokenizer's cache tree in it.
+HUGGINGFACE_DIRECTORY_NAME = "huggingface"
+TOKENIZER_DIRECTORY_NAME = f"{HUGGINGFACE_DIRECTORY_NAME}/hub/models--bert-base-chinese"
+
+#: Every file under these data-directory trees must be recorded in the catalogue.
+CHINESE_SUPPORT_DIRECTORIES = (G2PW_DIRECTORY_NAME, TOKENIZER_DIRECTORY_NAME)
 
 
 def normalize_language(code: str) -> str:
@@ -232,6 +252,21 @@ class VoiceProfile:
     # directory. Discovered voices have no download URL -- whoever put the file
     # there is responsible for it surviving a rebuild.
     source: str = "manifest"
+    # Speaker within a multi-speaker model (libritts-high has 904). None for a
+    # single-speaker model. Several entries may share one model file.
+    speaker_id: Optional[int] = None
+    # "approved" (recommended) or "unverified" ("Not yet reviewed").
+    review_status: str = "unverified"
+    # Listed for a site without being turned on.
+    is_shown_by_default: bool = True
+    # Spoken for its language when the site has not chosen a voice.
+    is_language_default: bool = False
+    # Download sizes, for the free-space check. None when not recorded.
+    model_size_bytes: Optional[int] = None
+    config_size_bytes: Optional[int] = None
+    # Attribution line for the licenses page: the dataset, its license, and any
+    # credit inherited from the base model the voice was fine-tuned from.
+    credit: str = ""
 
     @property
     def requires_license_review(self) -> bool:
@@ -244,7 +279,7 @@ class VoiceProfile:
         """
         if self.license_review_required is not None:
             return self.license_review_required
-        return license_key(self.license) not in PERMISSIVE_LICENSES
+        return not is_license_allowed(self.license)
 
     def to_public_dict(self, installed: bool) -> dict:
         return {
@@ -322,6 +357,50 @@ def _sha256(entry: dict, key: str) -> str:
     return value
 
 
+def _speaker_id(entry: dict) -> Optional[int]:
+    """An optional speaker index: a JSON integer of 0 or more."""
+    value = entry.get("speaker_id")
+    if value is None:
+        return None
+    is_integer = isinstance(value, int) and not isinstance(value, bool)
+    if not is_integer or value < 0:
+        raise VoiceError(
+            f"Voice manifest field 'speaker_id' must be an integer of 0 or more: {entry!r}"
+        )
+    return value
+
+
+def _size_in_bytes(entry: dict, key: str) -> Optional[int]:
+    """An optional file size: a JSON integer of 0 or more."""
+    value = entry.get(key)
+    if value is None:
+        return None
+    is_integer = isinstance(value, int) and not isinstance(value, bool)
+    if not is_integer or value < 0:
+        raise VoiceError(
+            f"Voice manifest field {key!r} must be an integer of 0 or more: {entry!r}"
+        )
+    return value
+
+
+def _review_status(entry: dict) -> str:
+    value = _optional(entry, "review_status", "unverified")
+    if value not in REVIEW_STATUSES:
+        raise VoiceError(
+            f"Voice manifest field 'review_status' must be one of "
+            f"{', '.join(REVIEW_STATUSES)} (a rejected voice is never catalogued): {entry!r}"
+        )
+    return value
+
+
+def _flag(entry: dict, key: str, default: bool) -> bool:
+    """A JSON true/false that defaults when absent or null."""
+    value = _optional_bool(entry, key)
+    if value is None:
+        return default
+    return value
+
+
 def _profile_from_entry(entry: Any) -> VoiceProfile:
     if not isinstance(entry, dict):
         raise VoiceError(f"Voice manifest entry is not a JSON object: {entry!r}")
@@ -343,6 +422,13 @@ def _profile_from_entry(entry: Any) -> VoiceProfile:
         notes=_optional(entry, "notes"),
         lineage=_optional(entry, "lineage"),
         license_review_required=_optional_bool(entry, "license_review_required"),
+        speaker_id=_speaker_id(entry),
+        review_status=_review_status(entry),
+        is_shown_by_default=_flag(entry, "is_shown_by_default", True),
+        is_language_default=_flag(entry, "is_language_default", False),
+        model_size_bytes=_size_in_bytes(entry, "model_size_bytes"),
+        config_size_bytes=_size_in_bytes(entry, "config_size_bytes"),
+        credit=_optional(entry, "credit"),
     )
 
 
@@ -355,8 +441,97 @@ def _read_json(path: Path) -> Any:
     return json.loads(Path(path).read_bytes())
 
 
-def _read_manifest(manifest_path: Path) -> List[VoiceProfile]:
-    """Every profile in one manifest file. Any problem is a :class:`VoiceError`."""
+@dataclass(frozen=True)
+class ChineseSupport:
+    """Recorded SHA-256 of each g2pW and tokenizer file Chinese voices read.
+
+    Paths are relative to the data directory, with forward slashes.
+    """
+
+    file_sha256s: Dict[str, str]
+
+
+def _relative_data_path(path_string: Any) -> str:
+    """A path inside the data directory: relative, with no ``..`` component."""
+    is_inside = False
+    if isinstance(path_string, str) and path_string:
+        posix_path = PurePosixPath(path_string)
+        is_relative = not posix_path.is_absolute() and not PureWindowsPath(path_string).drive
+        has_no_parent_step = ".." not in posix_path.parts
+        has_no_backslash = "\\" not in path_string
+        is_plain = has_no_parent_step and has_no_backslash
+        is_inside = is_relative and is_plain
+    if not is_inside:
+        raise VoiceError(
+            f"Chinese support file {path_string!r} must be a relative path inside "
+            "the data directory."
+        )
+    return path_string
+
+
+def _chinese_support(data: dict, manifest_path: Path) -> Optional[ChineseSupport]:
+    """The manifest's ``chinese_support`` block, if it has one."""
+    block = data.get("chinese_support")
+    if block is None:
+        return None
+    file_sha256s = block.get("file_sha256s") if isinstance(block, dict) else None
+    if not isinstance(file_sha256s, dict):
+        raise VoiceError(
+            f"Voice manifest {manifest_path}: 'chinese_support' needs a "
+            "'file_sha256s' object."
+        )
+    checked: Dict[str, str] = {}
+    for path_string, digest in file_sha256s.items():
+        entry = {"sha256": digest}
+        checked[_relative_data_path(path_string)] = _sha256(entry, "sha256")
+    return ChineseSupport(file_sha256s=checked)
+
+
+def chinese_support_problem(
+    chinese_support: Optional[ChineseSupport], data_dir: Path
+) -> Optional[str]:
+    """Why Chinese voices cannot be built from ``data_dir``, or None when they can.
+
+    Every file in the g2pW and tokenizer trees must be recorded, present and matching.
+    """
+    if chinese_support is None or not chinese_support.file_sha256s:
+        return (
+            "Chinese support file checksums are not recorded in the voice catalogue, "
+            "so the g2pW model cannot be verified."
+        )
+    data_dir = Path(data_dir)
+    for directory_name in CHINESE_SUPPORT_DIRECTORIES:
+        directory = data_dir / directory_name
+        if not directory.is_dir():
+            return f"Chinese support is not installed: {directory} is missing."
+        for path in sorted(directory.rglob("*")):
+            relative_path = path.relative_to(data_dir).as_posix()
+            is_unrecorded = path.is_file() and relative_path not in chinese_support.file_sha256s
+            if is_unrecorded:
+                return (
+                    f"Chinese support file {relative_path} is not in the voice catalogue; "
+                    f"{directory_name} has been changed."
+                )
+    for relative_path, expected in chinese_support.file_sha256s.items():
+        path = data_dir / relative_path
+        if not path.is_file():
+            return f"Chinese support file {relative_path} is missing from {data_dir}."
+        try:
+            actual = cached_file_sha256(path)
+        except OSError as error:
+            return f"Chinese support file {relative_path} cannot be read: {error}."
+        if actual != expected:
+            return (
+                f"Chinese support file {relative_path} does not match its catalogue "
+                "checksum; it has been changed or replaced."
+            )
+    return None
+
+
+def _read_manifest(
+    manifest_path: Path,
+) -> Tuple[List[VoiceProfile], Optional[ChineseSupport]]:
+    """Profiles and Chinese support of one manifest. Any problem is a :class:`VoiceError`."""
     manifest_path = Path(manifest_path)
     if not manifest_path.exists():
         raise VoiceError(f"Voice manifest not found: {manifest_path}")
@@ -385,7 +560,7 @@ def _read_manifest(manifest_path: Path) -> List[VoiceProfile]:
             )
         seen.add(profile.id)
         profiles.append(profile)
-    return profiles
+    return profiles, _chinese_support(data, manifest_path)
 
 
 def _discover_profiles(voices_dir: Path, claimed: Iterable[str]) -> List[VoiceProfile]:
@@ -482,13 +657,19 @@ def _profile_from_files(model_path: Path, config_path: Path) -> VoiceProfile:
 class VoiceRegistry:
     """Loads voice profiles from manifests and disk, and reports install state."""
 
-    def __init__(self, profiles: List[VoiceProfile], voices_dir: Path):
+    def __init__(
+        self,
+        profiles: List[VoiceProfile],
+        voices_dir: Path,
+        chinese_support: Optional[ChineseSupport] = None,
+    ):
         self._profiles: Dict[str, VoiceProfile] = {}
         for profile in profiles:
             if profile.id in self._profiles:
                 raise VoiceError(f"Voice id {profile.id!r} appears twice.")
             self._profiles[profile.id] = profile
         self._voices_dir = Path(voices_dir)
+        self.chinese_support = chinese_support
 
     @classmethod
     def from_manifest(
@@ -500,17 +681,17 @@ class VoiceRegistry:
     ) -> VoiceRegistry:
         """Build a registry from the manifest, an optional overlay, and disk.
 
-        Later sources win on id collisions: overlay entries replace bundled
-        ones, and discovery never overrides either -- a model file already
-        named by a manifest entry is left to that entry.
+        An overlay replaces bundled entries and ``chinese_support``; discovery never overrides.
         """
-        profiles = _read_manifest(manifest_path)
+        profiles, chinese_support = _read_manifest(manifest_path)
         if extra_manifest:
-            overlay = _read_manifest(extra_manifest)
+            overlay, overlay_chinese_support = _read_manifest(extra_manifest)
             by_id = {p.id: p for p in profiles}
             for profile in overlay:
                 by_id[profile.id] = profile
             profiles = list(by_id.values())
+            if overlay_chinese_support is not None:
+                chinese_support = overlay_chinese_support
 
         if not profiles:
             raise VoiceError(f"Voice manifest has no voices: {manifest_path}")
@@ -523,7 +704,7 @@ class VoiceRegistry:
                 if p.id not in known_ids
             ]
 
-        return cls(profiles, voices_dir)
+        return cls(profiles, voices_dir, chinese_support)
 
     @classmethod
     def from_settings(cls, settings: Settings) -> VoiceRegistry:
@@ -532,6 +713,7 @@ class VoiceRegistry:
             settings.voices_manifest,
             settings.voices_dir,
             extra_manifest=settings.extra_manifest,
+            discover=settings.voice_discovery,
         )
 
     # -- listing -----------------------------------------------------------
@@ -589,22 +771,16 @@ class VoiceRegistry:
         return exact + related
 
     def default_for_language(self, language: str) -> VoiceProfile:
-        """Best voice for a locale, preferring installed ones.
+        """Best voice for a locale: installed first, then the closest locale's language default.
 
-        Among equally close matches the catalogue order decides: the bundled
-        manifest's order, then new overlay entries in theirs. An overlay entry
-        that reuses an id keeps that id's place, so reordering an overlay does
-        not change the choice -- a site that wants a different voice for a
-        language names it in ``SYSCON_TTS_DEFAULT_VOICES``, which
-        :func:`~syscon_tts.alerts.resolve_voice_id` checks before calling
-        this. Quality deliberately does not decide: a high-quality
-        model is several times slower on APU-class hardware, and that trade is
-        the operator's to make, not this function's.
-
-        Raises :class:`UnknownVoiceError` when the catalogue has nothing for
-        the language at all -- the caller decides whether that is fatal or a
-        reason to fall back to the configured default voice.
+        Raises :class:`UnknownVoiceError` when the catalogue has nothing for the language.
         """
+        # An installed voice beats an uninstalled language default, so a site
+        # speaks with what it has. Ties fall to catalogue order: the bundled
+        # manifest's, then new overlay entries in theirs. A site that wants
+        # another voice names it in SYSCON_TTS_DEFAULT_VOICES, which
+        # resolve_voice_id checks first. Quality does not decide: a high model
+        # is several times slower on APU-class hardware.
         candidates = self.for_language(language, installed_only=True)
         if not candidates:
             candidates = self.for_language(language)
@@ -613,7 +789,10 @@ class VoiceRegistry:
             raise UnknownVoiceError(
                 f"No voice for language '{language}'. Available languages: {known}"
             )
-        return candidates[0]
+        closest_language = candidates[0].language
+        closest = [profile for profile in candidates if profile.language == closest_language]
+        language_defaults = [profile for profile in closest if profile.is_language_default]
+        return (language_defaults or closest)[0]
 
     # -- install state -----------------------------------------------------
 
@@ -623,15 +802,43 @@ class VoiceRegistry:
     def config_path(self, profile: VoiceProfile) -> Path:
         return self._voices_dir / profile.config
 
-    def is_installed(self, profile: VoiceProfile) -> bool:
-        """True when both files are non-empty regular files.
+    def files_present(self, profile: VoiceProfile) -> bool:
+        """True when both files are non-empty regular files, whatever their content.
 
-        A 0-byte file (an interrupted copy) or a directory of the same name
-        would otherwise count as installed and fail only at synthesis.
+        A 0-byte file (an interrupted copy) or a directory of the same name is not present.
         """
         return _nonempty_file(self.model_path(profile)) and _nonempty_file(
             self.config_path(profile)
         )
+
+    def not_installed_reason(self, profile: VoiceProfile) -> Optional[str]:
+        """Why ``profile`` is not installed, or None when it is.
+
+        A pinned file must match its SHA-256, checked through the hash cache of :mod:`.hashing`.
+        """
+        pinned_files = (
+            (self.model_path(profile), profile.model_sha256),
+            (self.config_path(profile), profile.config_sha256),
+        )
+        for path, expected_sha256 in pinned_files:
+            if not _nonempty_file(path):
+                return f"Voice '{profile.id}' is not installed: {path} is missing."
+            if not expected_sha256:
+                continue
+            try:
+                actual_sha256 = cached_file_sha256(path)
+            except OSError as error:
+                return f"Voice '{profile.id}' is not installed: {path} cannot be read ({error})."
+            if actual_sha256 != expected_sha256:
+                return (
+                    f"Voice '{profile.id}' is not installed: {path.name} does not match its "
+                    "catalogue checksum, so it is an older or different file."
+                )
+        return None
+
+    def is_installed(self, profile: VoiceProfile) -> bool:
+        """True when both files are present and every pinned one matches its catalogue SHA-256."""
+        return self.not_installed_reason(profile) is None
 
 
 def _nonempty_file(path: Path) -> bool:

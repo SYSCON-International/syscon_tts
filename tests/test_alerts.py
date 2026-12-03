@@ -15,6 +15,7 @@ import wave
 from pathlib import Path
 
 import pytest
+from catalogue_fixtures import placeholder_catalogue
 
 from syscon_tts import alerts as alerts_mod
 from syscon_tts.alerts import (
@@ -28,7 +29,7 @@ from syscon_tts.alerts import (
     request_fingerprint,
     sanitize_file_name,
 )
-from syscon_tts.config import Settings, default_manifest_path
+from syscon_tts.config import Settings
 from syscon_tts.engine import SynthesisError, SynthesisUnavailableError
 from syscon_tts.voices import VoiceRegistry
 
@@ -71,7 +72,7 @@ class FakeEngine:
 
 def build(tmp_path, engine=None, **setting_kwargs) -> AlertSynthesizer:
     settings = Settings(
-        voices_manifest=default_manifest_path(),
+        voices_manifest=placeholder_catalogue(tmp_path / "catalogue"),
         voices_dir=tmp_path / "voices",
         alerts_dir=tmp_path / "alerts",
         default_voice="en_us_kristin",
@@ -721,7 +722,7 @@ def test_temp_files_use_the_sweepable_prefix(tmp_path, monkeypatch):
 
 def _settings(tmp_path, **overrides):
     return Settings(
-        voices_manifest=default_manifest_path(),
+        voices_manifest=placeholder_catalogue(tmp_path / "catalogue"),
         voices_dir=tmp_path / "voices",
         alerts_dir=tmp_path / "alerts",
         default_voice="en_us_kristin",
@@ -729,38 +730,34 @@ def _settings(tmp_path, **overrides):
     )
 
 
-def test_build_engine_isolates_in_a_worker_when_piper_runs(monkeypatch, tmp_path):
-    # The whole espeak-ng containment hinges on this wiring: when Piper can run
-    # and isolation is on (the default), the alert path must get a WorkerEngine,
-    # not the in-process engine. The worker is spawned lazily, so building one
-    # here starts no subprocess.
+@pytest.mark.parametrize("is_piper_available", [True, False])
+def test_build_engine_isolates_in_a_worker(monkeypatch, tmp_path, is_piper_available):
+    # The whole espeak-ng containment hinges on this wiring: with isolation on
+    # (the default) the alert path gets a WorkerEngine, never the in-process
+    # engine, whether or not Piper loads here; without it the worker answers
+    # SynthesisUnavailableError itself. Building one starts no subprocess.
     from syscon_tts.worker import WorkerEngine
 
-    monkeypatch.setattr(alerts_mod, "piper_available", lambda: True)
+    monkeypatch.setattr(alerts_mod, "piper_available", lambda: is_piper_available, raising=False)
     settings = _settings(tmp_path)
     registry = VoiceRegistry.from_settings(settings)
     engine = alerts_mod._build_engine(settings, registry)
     assert isinstance(engine, WorkerEngine)
 
 
-def test_build_engine_honours_isolation_off(monkeypatch, tmp_path):
+def test_build_engine_honours_isolation_off(tmp_path):
     from syscon_tts.engine import TTSEngine
 
-    monkeypatch.setattr(alerts_mod, "piper_available", lambda: True)
     settings = _settings(tmp_path, worker_isolation=False)
     registry = VoiceRegistry.from_settings(settings)
     engine = alerts_mod._build_engine(settings, registry)
     assert isinstance(engine, TTSEngine)
 
 
-def test_build_engine_stays_in_process_without_piper(monkeypatch, tmp_path):
-    from syscon_tts.engine import TTSEngine
-
-    monkeypatch.setattr(alerts_mod, "piper_available", lambda: False)
-    settings = _settings(tmp_path)  # isolation on, but Piper cannot run
-    registry = VoiceRegistry.from_settings(settings)
-    engine = alerts_mod._build_engine(settings, registry)
-    assert isinstance(engine, TTSEngine)
+def test_in_process_engine_downloads_into_the_data_dir(tmp_path):
+    settings = _settings(tmp_path, worker_isolation=False, data_dir=tmp_path / "data")
+    engine = alerts_mod._build_engine(settings, VoiceRegistry.from_settings(settings))
+    assert engine._data_dir == tmp_path / "data"
 
 
 def test_worker_isolation_defaults_on_and_parses_the_env_flag(monkeypatch, tmp_path):

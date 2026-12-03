@@ -10,24 +10,35 @@ the package runs fully offline.
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import http.client
 import logging
+import math
 import os
+import shutil
+import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
-from . import tempfiles
+from . import hashing, tempfiles
 from .errors import SysconTTSError
+from .hashing import cached_file_sha256, file_sha256
 from .voices import VoiceProfile, VoiceRegistry, normalize_language
 
 logger = logging.getLogger(__name__)
 
 #: Downloads are large (~60 MB per model); allow a generous connect timeout.
 DEFAULT_TIMEOUT = 60
+
+#: Free space a download or import must leave on the voices directory's
+#: filesystem: the APU's database and logs share it.
+FREE_SPACE_RESERVE_BYTES = 2048 * 1024 * 1024
+
+_BYTES_PER_MEGABYTE = 1024 * 1024
 
 #: Mode for installed model files. ``mkstemp`` creates them 0600 and the rename
 #: keeps that, so a model fetched with ``sudo`` would be unreadable by the
@@ -53,6 +64,18 @@ class LicenseReviewRequired(DownloadError):
     """
 
 
+class InsufficientDiskSpaceError(DownloadError):
+    """A download would leave less free space than the voices directory must keep."""
+
+
+#: ``download_status`` values of HTTP API version 1 (docs/HTTP_API.md).
+DOWNLOAD_STATUS_NOT_DOWNLOADED = "not_downloaded"
+DOWNLOAD_STATUS_QUEUED = "queued"
+DOWNLOAD_STATUS_DOWNLOADING = "downloading"
+DOWNLOAD_STATUS_INSTALLED = "installed"
+DOWNLOAD_STATUS_FAILED = "failed"
+
+
 @dataclass
 class DownloadResult:
     voice_id: str
@@ -62,26 +85,16 @@ class DownloadResult:
     size: int
 
 
-def file_sha256(path: Path) -> str:
-    """Hex SHA-256 of a file, read in chunks (models are ~60 MB)."""
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _fetch(
     url: str,
     dest: Path,
     timeout: int = DEFAULT_TIMEOUT,
     sha256: str = "",
+    size_in_bytes: Optional[int] = None,
 ) -> int:
-    """Download ``url`` to ``dest`` atomically. Returns bytes written.
+    """Download ``url`` to ``dest`` atomically, checked against ``sha256``; returns bytes written.
 
-    When ``sha256`` is given the bytes are checked before ``dest`` appears, so
-    a changed or tampered upstream file is never left where the engine would
-    load it.
+    The download stops, and nothing is installed, once more than ``size_in_bytes`` bytes arrive.
     """
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -103,9 +116,17 @@ def _fetch(
         # Wrap the descriptor first so it is closed even if urlopen raises --
         # otherwise the leaked handle also blocks the cleanup unlink on Windows.
         digest = hashlib.sha256()
+        received_bytes = 0
         with open(fd, "wb") as handle:
             with urllib.request.urlopen(url, timeout=timeout) as response:
                 for chunk in iter(lambda: response.read(1024 * 1024), b""):
+                    received_bytes += len(chunk)
+                    is_oversized = size_in_bytes is not None and received_bytes > size_in_bytes
+                    if is_oversized:
+                        raise DownloadError(
+                            f"{url} sent more than the {size_in_bytes} bytes the catalogue "
+                            "records, so the download was stopped. The file was not installed."
+                        )
                     digest.update(chunk)
                     handle.write(chunk)
             if hasattr(os, "fchmod"):  # POSIX; Windows has no mode to fix
@@ -119,6 +140,7 @@ def _fetch(
                 f"got {digest.hexdigest()}). The file was not installed."
             )
         tmp.replace(dest)
+        hashing.remember(dest, digest.hexdigest())
         return size
     except urllib.error.HTTPError as exc:
         tmp.unlink(missing_ok=True)
@@ -151,8 +173,8 @@ def _fetch(
 
 def _assets(profile: VoiceProfile):
     return (
-        (profile.model, profile.model_url, profile.model_sha256),
-        (profile.config, profile.config_url, profile.config_sha256),
+        (profile.model, profile.model_url, profile.model_sha256, profile.model_size_bytes),
+        (profile.config, profile.config_url, profile.config_sha256, profile.config_size_bytes),
     )
 
 
@@ -164,7 +186,7 @@ def verify_voice(profile: VoiceProfile, voices_dir: Path) -> list[str]:
     reported here -- install state is :meth:`VoiceRegistry.is_installed`'s job.
     """
     problems = []
-    for file_name, _, expected in _assets(profile):
+    for file_name, _url, expected, _size_in_bytes in _assets(profile):
         path = Path(voices_dir) / file_name
         if not expected or not path.is_file():
             continue
@@ -190,17 +212,31 @@ def verify_voice(profile: VoiceProfile, voices_dir: Path) -> list[str]:
     return problems
 
 
+def _is_present_and_matching(path: Path, sha256: str) -> bool:
+    """True for a non-empty file that matches ``sha256``, or any non-empty file when unpinned."""
+    try:
+        is_present = path.is_file() and path.stat().st_size > 0
+        if not is_present:
+            return False
+        return not sha256 or cached_file_sha256(path) == sha256
+    except OSError:
+        return False
+
+
 def download_voice(
     profile: VoiceProfile,
     voices_dir: Path,
     force: bool = False,
     on_progress: Optional[Callable[[str], None]] = None,
 ) -> list[DownloadResult]:
-    """Fetch the model and config for one voice profile."""
+    """Fetch the model and config for one voice profile.
+
+    A present file is kept only when it matches its pinned SHA-256; otherwise it is replaced.
+    """
     results: list[DownloadResult] = []
-    for file_name, url, sha256 in _assets(profile):
+    for file_name, url, sha256, size_in_bytes in _assets(profile):
         dest = Path(voices_dir) / file_name
-        if dest.is_file() and dest.stat().st_size > 0 and not force:
+        if not force and _is_present_and_matching(dest, sha256):
             if on_progress:
                 on_progress(f"  ok   {file_name} (already present)")
             results.append(
@@ -215,7 +251,7 @@ def download_voice(
         if on_progress:
             on_progress(f"  get  {file_name}")
         logger.info("Downloading %s for voice %s from %s", file_name, profile.id, url)
-        size = _fetch(url, dest, sha256=sha256)
+        size = _fetch(url, dest, sha256=sha256, size_in_bytes=size_in_bytes)
         results.append(DownloadResult(profile.id, file_name, dest, False, size))
     return results
 
@@ -321,7 +357,159 @@ def download_voices(
     if removed and on_progress:
         on_progress(f"  removed {removed} partial download(s) from an earlier run")
 
+    # Before anything is fetched, so a refusal writes nothing.
+    check_free_space(profiles, voices_dir, force=force)
+
     results: list[DownloadResult] = []
     for profile in profiles:
         results.extend(download_voice(profile, voices_dir, force, on_progress))
     return results
+
+
+def free_space_in_bytes(directory: Path) -> int:
+    """Free bytes on the filesystem that holds ``directory``, or would once it is created."""
+    existing = Path(directory).resolve()
+    while not existing.exists() and existing != existing.parent:
+        existing = existing.parent
+    return shutil.disk_usage(existing).free
+
+
+def insufficient_space_message(
+    action: str, voice_ids: Iterable[str], needed_bytes: int, free_bytes: int
+) -> Optional[str]:
+    """The refusal message when ``needed_bytes`` would leave less than the reserve, else None."""
+    if free_bytes - needed_bytes >= FREE_SPACE_RESERVE_BYTES:
+        return None
+    needed_megabytes = math.ceil(needed_bytes / _BYTES_PER_MEGABYTE)
+    free_megabytes = free_bytes // _BYTES_PER_MEGABYTE
+    reserve_megabytes = FREE_SPACE_RESERVE_BYTES // _BYTES_PER_MEGABYTE
+    return (
+        f"Not enough disk space to {action} {', '.join(voice_ids)}: {needed_megabytes} MB is "
+        f"needed, {free_megabytes} MB is free, and {reserve_megabytes} MB must stay free."
+    )
+
+
+def check_free_space(
+    profiles: Iterable[VoiceProfile],
+    voices_dir: Path,
+    force: bool = False,
+    pending_profiles: Iterable[VoiceProfile] = (),
+) -> None:
+    """Raise :class:`InsufficientDiskSpaceError` when downloading ``profiles`` breaks the reserve.
+
+    Queued ``pending_profiles`` count too; a shared file counts once, an installed file not at all.
+    """
+    profiles = list(profiles)
+    needed_bytes = 0
+    counted_file_names = set()
+    for profile in [*pending_profiles, *profiles]:
+        sized_files = (
+            (profile.model, profile.model_sha256, profile.model_size_bytes),
+            (profile.config, profile.config_sha256, profile.config_size_bytes),
+        )
+        for file_name, sha256, size_in_bytes in sized_files:
+            is_skipped = file_name in counted_file_names or not size_in_bytes
+            if is_skipped:
+                continue
+            counted_file_names.add(file_name)
+            is_kept = not force and _is_present_and_matching(Path(voices_dir) / file_name, sha256)
+            if not is_kept:
+                needed_bytes += size_in_bytes
+    if not needed_bytes:
+        return
+    message = insufficient_space_message(
+        "download", [profile.id for profile in profiles], needed_bytes,
+        free_space_in_bytes(voices_dir),
+    )
+    if message:
+        raise InsufficientDiskSpaceError(message)
+
+
+class DownloadQueue:
+    """Downloads voices one at a time in a background thread and tracks each voice's state.
+
+    State lives in this process only; a finished download is read back from the disk.
+    """
+
+    def __init__(self, voices_dir: Path):
+        self._voices_dir = Path(voices_dir)
+        self._condition = threading.Condition()
+        self._pending: collections.deque = collections.deque()
+        # voice id -> (download status, error message); finished downloads are dropped.
+        self._states: Dict[str, Tuple[str, Optional[str]]] = {}
+        self._thread: Optional[threading.Thread] = None
+        self._downloading: Optional[VoiceProfile] = None
+
+    def submit(self, profiles: Iterable[VoiceProfile]) -> List[VoiceProfile]:
+        """Queue each profile not already queued or downloading; return the ones queued."""
+        queued: List[VoiceProfile] = []
+        with self._condition:
+            for profile in profiles:
+                status, _error = self._states.get(profile.id, (None, None))
+                is_in_progress = status in (DOWNLOAD_STATUS_QUEUED, DOWNLOAD_STATUS_DOWNLOADING)
+                if is_in_progress:
+                    continue
+                self._states[profile.id] = (DOWNLOAD_STATUS_QUEUED, None)
+                self._pending.append(profile)
+                queued.append(profile)
+            if queued and self._thread is None:
+                self._thread = threading.Thread(
+                    target=self._run, name="syscon-tts-voice-downloads", daemon=True
+                )
+                self._thread.start()
+        return queued
+
+    def status(self, voice_id: str, is_installed: bool) -> Tuple[str, Optional[str]]:
+        """The ``download_status`` and ``download_error`` of one voice."""
+        with self._condition:
+            status, error = self._states.get(voice_id, (None, None))
+        is_in_progress = status in (DOWNLOAD_STATUS_QUEUED, DOWNLOAD_STATUS_DOWNLOADING)
+        if is_in_progress:
+            return status, None
+        if is_installed:
+            return DOWNLOAD_STATUS_INSTALLED, None
+        if status == DOWNLOAD_STATUS_FAILED:
+            return status, error
+        return DOWNLOAD_STATUS_NOT_DOWNLOADED, None
+
+    def pending_profiles(self) -> List[VoiceProfile]:
+        """The voices queued or downloading, whose space a new request must leave room for."""
+        with self._condition:
+            pending = list(self._pending)
+            if self._downloading is not None:
+                pending.insert(0, self._downloading)
+        return pending
+
+    def wait_until_idle(self, timeout: float) -> bool:
+        """Block until nothing is queued or downloading; False if ``timeout`` passed first."""
+        with self._condition:
+            return self._condition.wait_for(lambda: self._thread is None, timeout)
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                if not self._pending:
+                    self._thread = None
+                    self._condition.notify_all()
+                    return
+                profile = self._pending.popleft()
+                self._downloading = profile
+                self._states[profile.id] = (DOWNLOAD_STATUS_DOWNLOADING, None)
+            try:
+                # A download killed earlier in this long-running process leaves its partial file.
+                tempfiles.sweep_stale(self._voices_dir)
+                # Checked again here: the downloads before this one used up space.
+                check_free_space([profile], self._voices_dir)
+                download_voice(profile, self._voices_dir)
+            except Exception as error:  # noqa: BLE001 - every failure is reported, none ends the thread
+                logger.warning("Download of voice %s failed: %s", profile.id, error)
+                state = (DOWNLOAD_STATUS_FAILED, str(error) or type(error).__name__)
+            else:
+                logger.info("Downloaded voice %s", profile.id)
+                state = None
+            with self._condition:
+                self._downloading = None
+                if state is None:
+                    self._states.pop(profile.id, None)
+                else:
+                    self._states[profile.id] = state

@@ -19,15 +19,16 @@ jobs:
       fail-fast: false
       matrix:
         # Linux is the deployment target, so it carries the supported
-        # interpreter range -- including 3.12, where the dependency marker
-        # deliberately skips Piper. Windows and macOS are developer machines:
-        # they are here to prove the package installs and imports with Piper
-        # absent, which is the whole cross-platform contract.
+        # interpreter range. Windows and macOS are developer machines: piper-tts
+        # 1.8.0 publishes wheels for them too, so they install the real engine.
+        # Python 3.9 is end of life and setup-python has no build of it for
+        # Ubuntu 26.04 (ubuntu-latest), so that row stays on 24.04.
         include:
-          - { os: ubuntu-latest, python-version: "3.9" }
+          - { os: ubuntu-24.04, python-version: "3.9" }
           - { os: ubuntu-latest, python-version: "3.10" }
           - { os: ubuntu-latest, python-version: "3.11" }
           - { os: ubuntu-latest, python-version: "3.12" }
+          - { os: ubuntu-latest, python-version: "3.13" }
           - { os: windows-latest, python-version: "3.11" }
           - { os: macos-latest, python-version: "3.11" }
     steps:
@@ -40,26 +41,26 @@ jobs:
           cache: pip
 
       - name: Install
-        # No extras juggling per platform: the piper-tts marker in pyproject
-        # resolves it on Linux and skips it elsewhere. If this step fails on
-        # Windows or macOS, the marker has regressed.
+        # piper-tts is a plain dependency on every platform; if this step fails
+        # anywhere, a pinned wheel is missing for that platform.
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      - name: Confirm Piper presence matches the platform
+      - name: Confirm Piper 1.8.0 is installed and imports on every platform
         shell: bash
         run: |
           python - <<'PY'
+          import importlib.metadata
           import sys
           from syscon_tts import piper_available
-          expected = sys.platform.startswith("linux") and sys.version_info < (3, 12)
+          version = importlib.metadata.version("piper-tts")
           actual = piper_available()
-          print(f"platform={sys.platform} expected_piper={expected} actual={actual}")
-          if expected != actual:
+          print(f"platform={sys.platform} piper-tts={version} importable={actual}")
+          if version != "1.8.0" or not actual:
               raise SystemExit(
-                  f"Piper availability {actual} does not match the dependency "
-                  f"marker's intent {expected} for this platform."
+                  f"Expected piper-tts 1.8.0 importable on {sys.platform}; "
+                  f"got {version}, importable={actual}."
               )
           PY
 
@@ -133,18 +134,21 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install with the real engine
-        # Every unit test fakes piper and onnxruntime, so the hand-copied
-        # PiperVoice.load path and the floating onnxruntime are never actually
-        # exercised. This job runs the real thing end to end. `dev` is needed so
-        # pytest is present for the worker tests below (without it the worker
-        # step failed to even start -- CI was red on main).
+        # Every unit test fakes piper and onnxruntime, so the engine's own
+        # PiperVoice construction and the floating onnxruntime are never
+        # exercised there. This job runs the real thing end to end. `dev` is
+        # needed so pytest is present for the worker tests below.
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[piper,dev]"
+          pip install -e ".[dev]"
       - name: Download one voice and synthesize
         env:
           SYSCON_TTS_VOICES_DIR: ${{ runner.temp }}/voices
           SYSCON_TTS_ALERTS_DIR: ${{ runner.temp }}/alerts
+          # doctor fails a host whose configured default voice is not installed,
+          # and the package default (en_us_libritts_high_p1422) is a 137 MB
+          # model. This job installs only en_us_kristin, so it configures that.
+          SYSCON_TTS_DEFAULT_VOICE: en_us_kristin
         run: |
           syscon-tts download-voices en_us_kristin
           syscon-tts doctor --language en-us
@@ -176,15 +180,23 @@ jobs:
         # root, which no unit test can cover. Render one alert as root with
         # SYSCON_TTS_WORKER_USER=nobody and confirm it still produces audio --
         # i.e. the dropped worker can read the voices and the root parent never
-        # ran espeak-ng. Models must be group/other-readable for `nobody`.
+        # ran espeak-ng. `nobody` cannot traverse /home/runner (mode 750), which
+        # holds the checkout, its editable install (so _worker_entry.py) and
+        # runner.temp. So this step installs the package, not editable, into a
+        # venv under /tmp and copies the voices beside it, all readable by
+        # `nobody`.
         run: |
-          sudo chmod -R a+rX "${{ runner.temp }}/voices"
+          python -m venv /tmp/privilege-venv
+          /tmp/privilege-venv/bin/pip install --quiet .
+          cp -r "${{ runner.temp }}/voices" /tmp/privilege-voices
+          chmod -R a+rX /tmp/privilege-venv /tmp/privilege-voices
           sudo env \
-            SYSCON_TTS_VOICES_DIR="${{ runner.temp }}/voices" \
-            SYSCON_TTS_ALERTS_DIR="${{ runner.temp }}/alerts_root" \
+            SYSCON_TTS_VOICES_DIR=/tmp/privilege-voices \
+            SYSCON_TTS_DATA_DIR=/tmp/privilege-data \
+            SYSCON_TTS_ALERTS_DIR=/tmp/alerts_root \
             SYSCON_TTS_WORKER_USER=nobody \
-            "$(which syscon-tts)" alert "Dropped worker announcement." --voice en_us_kristin
-          test -n "$(ls -A "${{ runner.temp }}/alerts_root")" || { echo "::error::no alert WAV from the dropped worker"; exit 1; }
+            /tmp/privilege-venv/bin/syscon-tts alert "Dropped worker announcement." --voice en_us_kristin
+          test -n "$(sudo ls -A /tmp/alerts_root)" || { echo "::error::no alert WAV from the dropped worker"; exit 1; }
       - name: The alert path survives a worker crash and keeps serving (real Piper)
         # Medium #20, made explicit outside pytest: a crash in the worker must
         # surface to the caller as a catchable error, and the very next alert
@@ -217,4 +229,50 @@ jobs:
               print("alert path recovered after a worker crash OK")
           finally:
               synth.engine.close()
+          PY
+      - name: The HTTP service answers, and survives a worker crash (real Piper)
+        # HTTP API version 1 as PlantStar calls it: /health reports api_version
+        # 1 and status ok, /synthesize returns WAV, a worker crash is a
+        # retryable 503 worker_crashed, and the next request still synthesizes.
+        env:
+          SYSCON_TTS_VOICES_DIR: ${{ runner.temp }}/voices
+          SYSCON_TTS_DATA_DIR: ${{ runner.temp }}/data
+          SYSCON_TTS_WORKER_SELFTEST: "1"
+        run: |
+          syscon-tts serve --host 127.0.0.1 --port 5002 > serve.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid"; cat serve.log' EXIT
+          python - <<'PY'
+          import json, time, urllib.error, urllib.request
+
+          def call(method, path, body=None):
+              data = None if body is None else json.dumps(body).encode()
+              request = urllib.request.Request(
+                  "http://127.0.0.1:5002" + path, data=data, method=method,
+                  headers={"Content-Type": "application/json"},
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      return response.status, response.read()
+              except urllib.error.HTTPError as error:
+                  return error.code, error.read()
+
+          for _ in range(60):
+              try:
+                  status, body = call("GET", "/health")
+                  break
+              except urllib.error.URLError:
+                  time.sleep(1)
+          else:
+              raise SystemExit("the service never answered /health")
+          health = json.loads(body)
+          assert health["api_version"] == 1 and health["status"] == "ok", health
+          text = {"text": "Machine four fault detected.", "voice": "en_us_kristin"}
+          status, audio = call("POST", "/synthesize", text)
+          assert status == 200 and audio[:4] == b"RIFF", (status, audio[:200])
+          status, body = call("POST", "/synthesize", {"text": "\x00syscon-tts-selftest-crash\x00"})
+          assert status == 503 and json.loads(body)["code"] == "worker_crashed", body
+          status, audio = call("POST", "/synthesize", text)
+          assert status == 200 and audio[:4] == b"RIFF", (status, audio[:200])
+          print("HTTP service survived a worker crash and kept synthesizing OK")
           PY

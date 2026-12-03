@@ -78,15 +78,51 @@ def test_describe_is_json_safe(monkeypatch):
     _clear_env(monkeypatch)
     described = load_settings().describe()
     assert set(described) == {
-        "voices_manifest", "extra_manifest", "voices_dir", "alerts_dir",
+        "voices_manifest", "extra_manifest", "data_dir", "voices_dir", "alerts_dir",
         "host", "port", "default_voice", "default_voices", "max_text_chars",
         "max_alert_chars", "max_loaded_voices", "max_concurrent_synthesis",
-        "threads", "file_mode", "dir_mode",
+        "threads", "file_mode", "dir_mode", "voice_discovery",
         "worker_isolation", "worker_user", "worker_timeout",
     }
     assert all(
         v is None or isinstance(v, (str, int, float, dict)) for v in described.values()
     )
+
+
+def test_describe_round_trips_through_settings(monkeypatch, tmp_path):
+    # The worker rebuilds its Settings from describe(), so a setting missing
+    # there silently reverts to its default inside the worker.
+    _clear_env(monkeypatch)
+    settings = load_settings(data_dir=tmp_path / "data", voice_discovery=False)
+    rebuilt = Settings(**settings.describe())
+    assert rebuilt == settings
+
+
+def test_data_dir_comes_from_the_environment(monkeypatch, tmp_path):
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("SYSCON_TTS_DATA_DIR", str(tmp_path / "data"))
+    settings = load_settings()
+    assert settings.data_dir == tmp_path / "data"
+    # Voices and alerts follow the data dir unless named themselves.
+    assert settings.voices_dir == tmp_path / "data" / "voices"
+    assert settings.alerts_dir == tmp_path / "data" / "alerts"
+
+
+def test_data_dir_defaults_to_the_platform_data_dir(monkeypatch):
+    _clear_env(monkeypatch)
+    assert load_settings().data_dir == default_data_dir()
+
+
+def test_voice_discovery_defaults_on_and_parses_the_env_flag(monkeypatch):
+    _clear_env(monkeypatch)
+    assert load_settings().voice_discovery is True
+    monkeypatch.setenv("SYSCON_TTS_VOICE_DISCOVERY", "0")
+    assert load_settings().voice_discovery is False
+
+
+def test_http_text_limit_defaults_to_1000_characters(monkeypatch):
+    _clear_env(monkeypatch)
+    assert load_settings().max_text_chars == 1000
 
 
 def test_settings_can_be_built_without_the_environment(monkeypatch, tmp_path):
@@ -300,28 +336,37 @@ def test_version_is_single_sourced_from_version_module():
         assert 'attr = "syscon_tts._version.__version__"' in text
 
 
-def test_piper_engine_stays_pinned_to_1_2_0():
-    """piper-tts must not move past 1.2.x without a legal review.
-
-    1.2.0 is MIT, but piper-tts >= 1.3 moved to OHF-voice/piper1-gpl and is
-    GPL-3.0-or-later. A routine dependency bump would silently relicense what
-    ships on customer hardware. See README, "Engine licensing".
-    """
+def _pyproject() -> dict:
+    """The parsed pyproject.toml, or a skip when the source tree is absent."""
     pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
     if not pyproject.is_file():
         pytest.skip("pyproject.toml not available")
-    text = pyproject.read_text(encoding="utf-8")
-    pins = re.findall(r'"piper-tts([^";]*)', text)
-    assert pins, "piper-tts dependency not found"
-    assert set(pins) == {"==1.2.0"}, (
-        f"piper-tts pin changed to {pins}; engine licence needs legal review "
-        "before this can move (see README, Engine licensing)"
-    )
+    tomllib = pytest.importorskip("tomllib")
+    return tomllib.loads(pyproject.read_text(encoding="utf-8"))
+
+
+def test_piper_pin_is_1_8_0():
+    """piper-tts is exactly 1.8.0, a plain dependency on every platform.
+
+    Moving it is deliberate: the engine API and its espeak-ng change with it.
+    """
+    project = _pyproject()["project"]
+    pins = [d for d in project["dependencies"] if d.startswith("piper-tts")]
+    assert pins == ["piper-tts==1.8.0"], pins
+    assert "piper" not in project.get("optional-dependencies", {})
+
+
+def test_package_is_gpl_and_lists_supported_pythons():
+    project = _pyproject()["project"]
+    assert project["license"] == "GPL-3.0-or-later"
+    classifiers = set(project["classifiers"])
+    for version in ("3.9", "3.10", "3.11", "3.12", "3.13"):
+        assert f"Programming Language :: Python :: {version}" in classifiers
 
 
 def test_package_imports_without_piper():
-    # The whole cross-platform story depends on this: importing the package
-    # must never require the Linux-only engine.
+    # Importing the package must not require the engine; Piper is imported
+    # only when synthesis is attempted.
     assert syscon_tts.__version__
     assert callable(piper_available)
     assert isinstance(piper_available(), bool)

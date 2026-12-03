@@ -1,35 +1,6 @@
-"""Syscon TTS - offline text-to-speech for the PlantStar APU.
+"""Syscon TTS - offline Piper text-to-speech: an HTTP service, a CLI and a small library.
 
-Wraps the Piper neural TTS engine (CPU-only, fully offline) behind a small
-library, a command-line tool, and an optional HTTP server. This is the only
-speech backend PlantStar ships; there is no VoiceText fallback.
-
-Piper only installs on Linux, which is where every APU runs. Importing this
-package is nonetheless safe on Windows and macOS: the Piper import is deferred
-until synthesis is attempted, so developers on those platforms can install the
-package, inspect voices, and replay audio generated elsewhere. Attempting to
-generate new audio there raises
-:class:`~syscon_tts.engine.SynthesisUnavailableError`.
-
-Typical APU usage -- resolve alert text to a WAV, synthesizing only on a cache
-miss::
-
-    from syscon_tts import AlertSynthesizer
-
-    # Build once and keep it: the instance caches loaded voice models.
-    synth = AlertSynthesizer(
-        alerts_dir=Path(settings.MEDIA_ROOT, "public_alert_sounds"),
-    )
-    result = synth.ensure("Press 4 cavity pressure exceeded.")
-    print(result.path, result.cached)
-
-The file name is derived from the text and voice (``synth.file_name_for``),
-unique per message, so a caller that needs the name up front -- to build a
-URL -- asks for it rather than computing its own.
-
-Multilingual sites select a voice by locale rather than by id::
-
-    synth.ensure(message, language="es-mx")
+PlantStar uses only the HTTP service (``docs/HTTP_API.md``); importing this never loads Piper.
 """
 
 from ._version import __version__

@@ -1,43 +1,36 @@
-"""Piper TTS engine wrapper.
+"""Piper TTS engine (piper-tts 1.8.0): lazy loading into a bounded cache keyed by model file.
 
-Loads Piper voice models lazily and keeps a bounded number of them cached in
-memory, so the service does not pay model-load cost on every request without
-letting a multilingual site grow unboundedly (each medium-quality model is
-roughly 60 MB resident). Synthesis produces WAV bytes; optional MP3 output is
-available when ``ffmpeg`` is present on the host.
-
-Piper only installs on Linux (see :func:`piper_available`). Importing this
-module is always safe -- the Piper import is deferred until synthesis is
-actually attempted, and failure surfaces as
-:class:`SynthesisUnavailableError` rather than an ``ImportError``. That lets
-Windows and macOS machines import the package, list voices, and serve
-previously generated audio without Piper present.
-
-Thread safety: the APU calls this from a thread pool, because synthesis is a
-seconds-long CPU burn that must not block the Tornado IO loop. Loading is
-guarded per voice, and so is synthesis -- a single ``PiperVoice`` is not
-documented to be re-entrant, and serializing is what you want anyway on a CPU
-that has other jobs to do. Within one synthesis, onnxruntime defaults to one
-thread per physical core; pass ``threads`` (``SYSCON_TTS_THREADS``) to cap it.
+Piper is imported only when synthesis starts; Chinese voices are built only from checked files.
 """
 
 from __future__ import annotations
 
+import importlib
 import io
 import json
 import logging
-import platform
+import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import wave
 from collections import OrderedDict
-from typing import Dict, List, Optional
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
-from .config import DEFAULT_MAX_LOADED_VOICES
+from .config import DEFAULT_MAX_LOADED_VOICES, default_data_dir
 from .errors import SysconTTSError
-from .voices import VoiceNotInstalledError, VoiceProfile, VoiceRegistry
+from .voices import (
+    HUGGINGFACE_DIRECTORY_NAME,
+    VoiceNotInstalledError,
+    VoiceProfile,
+    VoiceRegistry,
+    VoiceUnavailableError,
+    chinese_support_problem,
+    primary_language,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +41,27 @@ logger = logging.getLogger(__name__)
 MIN_SPEED = 0.25
 MAX_SPEED = 4.0
 MAX_SENTENCE_SILENCE = 5.0
+
+#: Piper's phoneme type for voices that go through the g2pW Chinese phonemizer.
+PINYIN_PHONEME_TYPE = "pinyin"
+
+#: Piper's model file inside the g2pW directory; its absence means not installed.
+G2PW_MODEL_FILE_NAME = "g2pw.onnx"
+
+#: Piper's audio chunks are 16-bit samples.
+SAMPLE_WIDTH_IN_BYTES = 2
+
+#: What identifies a file on disk for the model cache: device, inode, size and mtime.
+FileSignature = Tuple[int, int, int, int]
+
+
+def _file_signature(path: Path) -> Optional[FileSignature]:
+    """The file's identity on disk, or None when it cannot be read."""
+    try:
+        status = Path(path).stat()
+    except OSError:
+        return None
+    return (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns)
 
 
 class SynthesisError(SysconTTSError):
@@ -72,30 +86,90 @@ class SynthesisUnavailableError(SynthesisError):
 
 
 def piper_available() -> bool:
-    """True if the Piper runtime can be imported on this machine."""
+    """True if Piper and its compiled espeak-ng bridge can be imported on this machine."""
     try:
         import piper  # noqa: F401
+
+        # Importing piper does not load the bridge, so a broken espeak-ng would pass unseen.
+        import piper.espeakbridge  # noqa: F401
     except Exception:
         return False
     return True
 
 
-def _unavailable_reason() -> str:
+def piper_unavailable_reason() -> str:
     """Explain, in operator terms, why Piper cannot be used here."""
-    system = platform.system()
-    if system in ("Windows", "Darwin"):
-        return (
-            f"Piper speech synthesis is not available on {system}. The "
-            "'piper-tts' dependency ships Linux-only binary wheels, so it is "
-            "deliberately skipped when installing on this platform. This "
-            "machine can still play and serve audio that was generated on a "
-            "Linux host; it cannot generate new audio."
-        )
     return (
-        "Piper speech synthesis is unavailable: the 'piper-tts' package could "
-        "not be imported. Install it with 'pip install syscon-tts[piper]' on a "
-        "Linux x86-64 host running Python 3.9-3.11."
+        "Piper speech synthesis is unavailable: the 'piper-tts' package or its "
+        "compiled espeak-ng could not be imported. Reinstall syscon-tts with pip; "
+        "it depends on piper-tts 1.8.0, which publishes wheels for Linux, Windows "
+        "and macOS on Python 3.9 and later."
     )
+
+
+def _check_g2pw_present(model_dir) -> None:
+    """Replacement for Piper's g2pW download: checks the model is there, never fetches it."""
+    model_path = Path(model_dir) / G2PW_MODEL_FILE_NAME
+    if not model_path.is_file():
+        raise VoiceUnavailableError(
+            f"Chinese support is not installed: {model_path} is missing, and the "
+            "service never downloads it."
+        )
+
+
+def _write_sentences(wav_file, voice, text, synthesis_config, sentence_silence) -> None:
+    """Write Piper's sentence chunks as 16-bit mono WAV, ``sentence_silence`` seconds apart.
+
+    Piper 1.8 yields one chunk per sentence at the voice's rate and dropped its own silence option.
+    """
+    sample_rate = voice.config.sample_rate
+    wav_file.setframerate(sample_rate)
+    wav_file.setsampwidth(SAMPLE_WIDTH_IN_BYTES)
+    wav_file.setnchannels(1)
+    silence = bytes(SAMPLE_WIDTH_IN_BYTES * int(sample_rate * sentence_silence))
+    is_first_chunk = True
+    for chunk in voice.synthesize(text, syn_config=synthesis_config):
+        if not is_first_chunk:
+            wav_file.writeframes(silence)
+        wav_file.writeframes(chunk.audio_int16_bytes)
+        is_first_chunk = False
+
+
+def _use_checked_tokenizer(data_dir: Path) -> None:
+    """Point Hugging Face at the checked tokenizer copy in ``data_dir``, with the network off."""
+    huggingface_home = Path(data_dir) / HUGGINGFACE_DIRECTORY_NAME
+    hub_cache = huggingface_home / "hub"
+    os.environ["HF_HOME"] = str(huggingface_home)
+    # HF_HUB_CACHE outranks HF_HOME, so it is pinned too.
+    os.environ["HF_HUB_CACHE"] = str(hub_cache)
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    # huggingface_hub reads these once, at import, so one imported earlier keeps its old values.
+    constants = sys.modules.get("huggingface_hub.constants")
+    if constants is None:
+        return
+    configured_cache = Path(str(getattr(constants, "HF_HUB_CACHE", ""))).resolve()
+    is_checked_cache = configured_cache == hub_cache.resolve()
+    is_offline = bool(getattr(constants, "HF_HUB_OFFLINE", False))
+    if not (is_checked_cache and is_offline):
+        raise VoiceUnavailableError(
+            "Chinese support is unavailable: Hugging Face was loaded before the "
+            f"tokenizer could be pinned to {hub_cache} offline."
+        )
+
+
+# Unguarded, Piper's g2pW path downloads an archive from an unpinned URL on first
+# use and runs its config.py, so the download is replaced by a check that never fetches.
+def _guard_chinese_downloads() -> None:
+    """Swap Piper's g2pW download function for :func:`_check_g2pw_present`."""
+    try:
+        phonemize_chinese = importlib.import_module("piper.phonemize_chinese")
+    except Exception as error:
+        raise VoiceUnavailableError(
+            f"Chinese support is not installed: Piper's Chinese phonemizer cannot "
+            f"be loaded ({error}). It needs the piper-tts 'zh' extra."
+        ) from error
+    phonemize_chinese.download_model = _check_g2pw_present
 
 
 class TTSEngine:
@@ -104,56 +178,85 @@ class TTSEngine:
         registry: VoiceRegistry,
         max_loaded_voices: int = DEFAULT_MAX_LOADED_VOICES,
         threads: Optional[int] = None,
+        data_dir: Optional[Path] = None,
     ):
         self._registry = registry
         self._max_loaded = max(1, int(max_loaded_voices))
         self._threads = int(threads) if threads else None
-        # Least-recently-used first, so eviction pops from the front.
+        # Piper's download_dir: g2pW lives here. Never the current directory.
+        self._data_dir = Path(data_dir) if data_dir else default_data_dir()
+        # Keyed by model file, least-recently-used first, so eviction pops from
+        # the front and speakers of one model share it. Loading and synthesis
+        # are serialized per model: a PiperVoice is not documented as re-entrant.
         self._loaded: OrderedDict[str, object] = OrderedDict()
-        self._voice_locks: Dict[str, threading.Lock] = {}
-        # Guards the two maps above -- never held while loading or speaking.
+        # The model and config signatures each cached model was loaded from. A
+        # file replaced since (an offline import) evicts the model.
+        self._loaded_signatures: Dict[str, Tuple] = {}
+        self._model_locks: Dict[str, threading.Lock] = {}
+        # Guards the maps above -- never held while loading or speaking.
         self._lock = threading.Lock()
 
     # -- model loading -----------------------------------------------------
 
-    def _voice_lock(self, voice_id: str) -> threading.Lock:
+    def _model_lock(self, model_file_name: str) -> threading.Lock:
         with self._lock:
-            lock = self._voice_locks.get(voice_id)
+            lock = self._model_locks.get(model_file_name)
             if lock is None:
                 lock = threading.Lock()
-                self._voice_locks[voice_id] = lock
+                self._model_locks[model_file_name] = lock
             return lock
 
-    def _cached(self, voice_id: str):
+    def _cached(self, model_file_name: str, signature: Optional[Tuple] = None):
+        """The loaded model, or None; one loaded from files that have since changed is evicted."""
         with self._lock:
-            voice = self._loaded.get(voice_id)
-            if voice is not None:
-                self._loaded.move_to_end(voice_id)
+            voice = self._loaded.get(model_file_name)
+            if voice is None:
+                return None
+            is_stale = (
+                signature is not None
+                and self._loaded_signatures.get(model_file_name) != signature
+            )
+            if is_stale:
+                del self._loaded[model_file_name]
+                self._loaded_signatures.pop(model_file_name, None)
+                logger.info("Evicted model %s: its files changed on disk", model_file_name)
+                return None
+            self._loaded.move_to_end(model_file_name)
             return voice
 
-    def _remember(self, voice_id: str, voice) -> None:
+    def _remember(self, model_file_name: str, voice, signature: Tuple) -> None:
         with self._lock:
-            self._loaded[voice_id] = voice
-            self._loaded.move_to_end(voice_id)
+            self._loaded[model_file_name] = voice
+            self._loaded_signatures[model_file_name] = signature
+            self._loaded.move_to_end(model_file_name)
             while len(self._loaded) > self._max_loaded:
                 # Dropping a model another thread is mid-synthesis with is
                 # safe: that thread holds its own reference, and the memory is
                 # reclaimed once it finishes.
                 evicted, _ = self._loaded.popitem(last=False)
+                self._loaded_signatures.pop(evicted, None)
                 logger.info(
-                    "Evicted voice %s (max_loaded_voices=%d)",
+                    "Evicted model %s (max_loaded_voices=%d)",
                     evicted, self._max_loaded,
                 )
 
+    def _files_signature(self, profile: VoiceProfile) -> Tuple:
+        model_path = self._registry.model_path(profile)
+        config_path = self._registry.config_path(profile)
+        return (_file_signature(model_path), _file_signature(config_path))
+
     def _load_voice(self, profile: VoiceProfile):
-        cached = self._cached(profile.id)
+        # Taken before the files are verified, so a change during loading is
+        # caught as stale on the next call rather than cached as current.
+        signature = self._files_signature(profile)
+        cached = self._cached(profile.model, signature)
         if cached is not None:
             return cached
 
-        # One loader per voice; a second caller waits rather than loading a
+        # One loader per model; a second caller waits rather than loading a
         # duplicate 60 MB model.
-        with self._voice_lock(profile.id):
-            cached = self._cached(profile.id)
+        with self._model_lock(profile.model):
+            cached = self._cached(profile.model, signature)
             if cached is not None:
                 return cached
 
@@ -161,22 +264,29 @@ class TTSEngine:
             # downloading voices would not help, so reporting "voice not
             # installed" first would send the operator down a dead end.
             try:
-                from piper import PiperVoice  # imported lazily; Linux-only
+                from piper import PiperVoice  # imported lazily
             except Exception as exc:
-                raise SynthesisUnavailableError(_unavailable_reason()) from exc
+                raise SynthesisUnavailableError(piper_unavailable_reason()) from exc
 
             model_path = self._registry.model_path(profile)
             config_path = self._registry.config_path(profile)
-            if not self._registry.is_installed(profile):
+            # A file that does not match its catalogue checksum is not loaded.
+            not_installed_reason = self._registry.not_installed_reason(profile)
+            if not_installed_reason:
                 raise VoiceNotInstalledError(
-                    f"Voice '{profile.id}' is not installed. Expected model at "
-                    f"{model_path}. Run 'syscon-tts download-voices "
+                    f"{not_installed_reason} Run 'syscon-tts download-voices "
                     f"{profile.id}' to fetch it."
                 )
 
             started = time.monotonic()
             try:
-                voice = self._open_voice(PiperVoice, model_path, config_path)
+                with open(config_path, encoding="utf-8") as handle:
+                    config_dictionary = json.load(handle)
+                if self._is_chinese(profile, config_dictionary):
+                    self._check_chinese_support()
+                voice = self._open_voice(PiperVoice, model_path, config_dictionary)
+            except SysconTTSError:
+                raise
             except Exception as exc:
                 # A corrupt or partial model (onnxruntime InvalidProtobuf), a
                 # malformed config (JSONDecodeError, KeyError) or a bad
@@ -195,15 +305,32 @@ class TTSEngine:
                 profile.id, time.monotonic() - started, self._threads or "default",
             )
 
-        self._remember(profile.id, voice)
+        self._remember(profile.model, voice, signature)
         return voice
 
-    def _open_voice(self, piper_voice, model_path, config_path):
+    @staticmethod
+    def _is_chinese(profile: VoiceProfile, config_dictionary) -> bool:
+        """True for a voice that goes through Piper's g2pW Chinese phonemizer."""
+        is_pinyin = False
+        if isinstance(config_dictionary, dict):
+            is_pinyin = config_dictionary.get("phoneme_type") == PINYIN_PHONEME_TYPE
+        return is_pinyin or primary_language(profile.language) == "zh"
+
+    def _check_chinese_support(self) -> None:
+        """Refuse a Chinese voice unless its files check out; then pin it to them, offline."""
+        problem = chinese_support_problem(self._registry.chinese_support, self._data_dir)
+        if problem:
+            raise VoiceUnavailableError(problem)
+        # Piper imports g2pW/config.py as a module; a written __pycache__ there
+        # would be an unrecorded file that turns Chinese off at the next check.
+        sys.dont_write_bytecode = True
+        _use_checked_tokenizer(self._data_dir)
+        _guard_chinese_downloads()
+
+    def _open_voice(self, piper_voice, model_path, config_dictionary):
         """Build a ``PiperVoice`` with our own onnxruntime session options.
 
-        Mirrors ``PiperVoice.load`` from piper-tts 1.2.0, which always passes
-        a default ``SessionOptions()`` and so offers no way to cap threads.
-        Safe to reproduce because that version is pinned exactly.
+        ``PiperVoice.load`` passes a default ``SessionOptions()``, so it offers no thread cap.
         """
         import onnxruntime
         from piper.config import PiperConfig
@@ -212,14 +339,13 @@ class TTSEngine:
         if self._threads:
             options.intra_op_num_threads = self._threads
             options.inter_op_num_threads = 1
-        with open(config_path, encoding="utf-8") as handle:
-            config = PiperConfig.from_dict(json.load(handle))
+        config = PiperConfig.from_dict(config_dictionary)
         session = onnxruntime.InferenceSession(
             str(model_path),
             sess_options=options,
             providers=["CPUExecutionProvider"],
         )
-        return piper_voice(config=config, session=session)
+        return piper_voice(session=session, config=config, download_dir=self._data_dir)
 
     @property
     def threads(self) -> Optional[int]:
@@ -231,9 +357,16 @@ class TTSEngine:
         self._load_voice(self._registry.get(voice_id))
 
     def loaded_voice_ids(self) -> List[str]:
-        """Currently resident voices, least recently used first."""
+        """Voices whose models are resident, least recently used model first."""
         with self._lock:
-            return list(self._loaded)
+            loaded_models = list(self._loaded)
+        profiles = self._registry.all()
+        return [
+            profile.id
+            for model_file_name in loaded_models
+            for profile in profiles
+            if profile.model == model_file_name
+        ]
 
     # -- synthesis ---------------------------------------------------------
 
@@ -244,16 +377,16 @@ class TTSEngine:
         speed: float = 1.0,
         sentence_silence: float = 0.2,
     ) -> bytes:
-        """Render ``text`` to WAV bytes using the given voice.
+        """Render ``text`` to WAV bytes, with ``sentence_silence`` seconds between sentences.
 
-        ``speed`` is a multiplier: 1.0 = normal, 2.0 = twice as fast,
-        0.5 = half speed. Piper uses ``length_scale`` (inverse of speed).
+        ``speed`` is a multiplier (2.0 = twice as fast): ``voice.config.length_scale / speed``.
         """
         if not text or not text.strip():
             raise SynthesisError("Text is empty.")
-        # Bounds, not just speed > 0: length_scale is 1/speed, so a near-zero
-        # speed (or a large per-sentence silence) turns a short request into
-        # minutes of audio and gigabytes of RAM while the voice lock is held.
+        # Bounds, not just speed > 0: length_scale is
+        # voice.config.length_scale / speed, so a near-zero speed (or a large
+        # per-sentence silence) turns a short request into minutes of audio and
+        # gigabytes of RAM while the voice lock is held.
         # The HTTP layer rejects these too (api.py); this guards every caller,
         # including the CLI and the library.
         if not MIN_SPEED <= speed <= MAX_SPEED:
@@ -268,22 +401,26 @@ class TTSEngine:
 
         profile = self._registry.get(voice_id)
         voice = self._load_voice(profile)
-        length_scale = 1.0 / speed
+        from piper import SynthesisConfig  # imported lazily, like PiperVoice
+
+        # A SynthesisConfig length_scale replaces the voice's own, so the
+        # voice's pacing is scaled rather than reset to 1.
+        synthesis_config = SynthesisConfig(
+            speaker_id=profile.speaker_id,
+            length_scale=voice.config.length_scale / speed,
+        )
 
         buffer = io.BytesIO()
         try:
-            # Serialize per voice: concurrent synthesis on one model has no
+            # Serialize per model: concurrent synthesis on one model has no
             # documented guarantee, and parallel CPU burn is not a win here.
-            with self._voice_lock(profile.id):
+            with self._model_lock(profile.model):
                 started = time.monotonic()
                 with wave.open(buffer, "wb") as wav_file:
-                    voice.synthesize(
-                        text,
-                        wav_file,
-                        length_scale=length_scale,
-                        sentence_silence=sentence_silence,
+                    _write_sentences(
+                        wav_file, voice, text, synthesis_config, sentence_silence
                     )
-        except VoiceNotInstalledError:
+        except SysconTTSError:
             raise
         except Exception as exc:  # pragma: no cover - piper runtime failure
             logger.exception("Synthesis failed with voice %s", profile.id)

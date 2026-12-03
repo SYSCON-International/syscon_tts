@@ -1,45 +1,12 @@
-"""Cache-first alert audio.
+"""Cache-first alert audio for library callers and ``syscon-tts alert`` (PlantStar uses HTTP).
 
-This is the module the PlantStar APU integrates against. It encapsulates the
-one contract the rest of the APU actually depends on: a WAV file exists at
-``<alerts_dir>/<file_name>.wav``. Everything downstream -- the websocket push,
-``/media/`` serving, and the file-cleanup pass -- is agnostic about how that
-file got there.
-
-The lookup is deliberately **cache first**:
-
-* If the WAV already exists *and was rendered from the same request* -- same
-  text, voice, speed and sentence silence -- it is returned immediately. This
-  path needs no Piper, so it works on Windows and macOS exactly as it does on
-  Linux.
-* Otherwise synthesis is attempted, which requires Piper and therefore Linux.
-  On other platforms this raises
-  :class:`~syscon_tts.engine.SynthesisUnavailableError`, which callers can
-  catch to degrade gracefully.
-
-That split is what lets developers on Windows/macOS exercise the full alert
-pipeline against audio generated on a Linux box, without installing Piper.
-
-"The same request" is checked, not assumed. Every WAV written here carries a
-fingerprint of its inputs in a standard RIFF ``LIST/INFO`` chunk, which
-players ignore, and a file whose fingerprint does not match -- or that has
-none -- is a cache miss. Keeping it inside the WAV rather than in a sidecar
-file means the APU's cleanup pass deletes it along with the audio.
-
-File names are unique per message by default: :func:`alert_file_name` keeps
-the first 41 characters of the sanitized text, so a directory listing stays
-readable, and appends a hash of the full text and voice. Without the hash, two
-messages differing only after character 50 would share one file, and a
-listener still waiting to play the first would hear the second.
-
-A multilingual site names a language rather than a voice::
-
-    synth = AlertSynthesizer(alerts_dir=..., default_voices={"zh_CN": "zh_cn_huayan"})
-    synth.ensure("Press 4 fault", language="zh-hans")
-
-One utterance is rendered by one voice, so text that mixes languages is spoken
-by whichever voice was selected -- split the message instead.
+A WAV at ``<alerts_dir>/<file_name>.wav`` is reused only when the request fingerprint in it matches.
 """
+
+# The fingerprint lives in the WAV's RIFF LIST/INFO chunk, which players ignore,
+# rather than a sidecar file, so whatever deletes the audio deletes it too. File
+# names keep 41 readable characters plus a hash of the full text and voice, so two
+# messages sharing a long prefix never share a file.
 
 from __future__ import annotations
 
@@ -55,33 +22,27 @@ from typing import Any, Optional
 
 from . import tempfiles
 from .config import Settings, load_settings
-from .engine import SynthesisError, SynthesizerClosedError, TTSEngine, piper_available
+from .engine import SynthesisError, SynthesizerClosedError, TTSEngine
 from .errors import SysconTTSError
 from .voices import UnknownVoiceError, VoiceRegistry, normalize_language
 
 
 def _build_engine(settings: Settings, registry: VoiceRegistry):
-    """The synthesis engine an :class:`AlertSynthesizer` uses by default.
+    """The synthesis engine: the isolated worker when ``worker_isolation`` is on, else in-process.
 
-    Isolates synthesis in a worker process when it is both wanted
-    (``worker_isolation``) and meaningful (Piper can actually run here, so
-    there is a native crash to contain). Elsewhere -- Windows and macOS
-    developer machines, where synthesis is unavailable anyway -- the in-process
-    engine is used, so nothing is spawned for a path that only ever raises
-    ``SynthesisUnavailableError``.
-
-    The worker rebuilds its registry from ``settings`` (a live
-    ``VoiceRegistry`` cannot cross the process boundary), so a caller that
-    passes a *custom* ``registry`` and wants it honoured during synthesis
-    should pass its own ``engine`` too. The default registry is itself built
-    from ``settings``, so the common path stays consistent.
+    The worker rebuilds its registry from ``settings``; a custom ``registry`` needs its own engine.
     """
-    if settings.worker_isolation and piper_available():
+    # Where Piper cannot load, the worker answers SynthesisUnavailableError
+    # itself, so isolation holds on every host.
+    if settings.worker_isolation:
         from .worker import WorkerEngine
 
         return WorkerEngine(settings)
     return TTSEngine(
-        registry, settings.max_loaded_voices, threads=settings.threads
+        registry,
+        settings.max_loaded_voices,
+        threads=settings.threads,
+        data_dir=settings.data_dir,
     )
 
 logger = logging.getLogger(__name__)

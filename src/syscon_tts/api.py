@@ -1,49 +1,90 @@
-"""HTTP API (FastAPI).
+"""HTTP API version 1 (FastAPI), how PlantStar uses syscon-tts; the contract is docs/HTTP_API.md.
 
-Optional -- install with ``pip install 'syscon-tts[server]'``. The APU does not
-need it: it imports :class:`~syscon_tts.alerts.AlertSynthesizer` in-process, so
-Django never inherits a web-framework dependency it does not use. The server
-exists for local operation and smoke-testing a provisioned host.
-
-Endpoints:
-    GET  /health              liveness/readiness probe
-    GET  /voices              list available voice profiles
-    POST /synthesize          render text to an audio file
-    GET  /                    service info
-
-Build the app with :func:`create_app`. The CLI ``serve`` command runs it as a
-uvicorn factory (``syscon_tts.api:create_app --factory``). Importing this
-module does nothing else: an app is built only when asked for, so a bad
-manifest path cannot fail an import. ``syscon_tts.api:app`` still works for
-``uvicorn syscon_tts.api:app`` and builds the default app on first access.
+Build the app with :func:`create_app`; ``syscon-tts serve`` runs it as a uvicorn factory.
 """
 
 from __future__ import annotations
 
-import math
+import contextlib
+import dataclasses
+import importlib.metadata
+import json
+import logging
+import sys
 import threading
-from typing import Optional
+from pathlib import Path
+from typing import List, Optional
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.encoders import jsonable_encoder
+from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
+from starlette.datastructures import Headers
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from . import __version__
-from .alerts import resolve_voice_id
+from . import __version__, download, tempfiles
+from .alerts import _build_engine, resolve_voice_id
 from .config import Settings, load_settings
 from .engine import (
     SynthesisError,
     SynthesisUnavailableError,
-    TTSEngine,
     piper_available,
+    piper_unavailable_reason,
 )
-from .voices import UnknownVoiceError, VoiceNotInstalledError, VoiceRegistry
+from .voices import (
+    UnknownVoiceError,
+    VoiceError,
+    VoiceNotInstalledError,
+    VoiceProfile,
+    VoiceRegistry,
+    VoiceUnavailableError,
+    chinese_support_problem,
+    primary_language,
+)
+from .worker import WorkerCrashedError, WorkerEngine, WorkerTimeoutError
+
+logger = logging.getLogger(__name__)
+
+#: The HTTP API version this module implements.
+API_VERSION = 1
+
+#: License of the engine every install includes (piper-tts and its espeak-ng).
+ENGINE_LICENSE = "GPL-3.0-or-later"
+
+#: The contract's ceiling on ``/synthesize`` text; the setting can only lower it.
+MAX_TEXT_CHARACTERS = 1000
+
+#: Most ids one ``/voices/download`` request may name: more than any catalogue holds.
+MAX_DOWNLOAD_VOICE_IDS = 1000
+
+#: Largest request body the service reads, far past any valid request.
+MAX_REQUEST_BODY_BYTES = 64 * 1024
+
+#: The PlantStar TTS add-on's manifest, beside the add-on's ``venv/``.
+ADDON_MANIFEST_FILE_NAME = "addon.json"
+
+#: ``unavailable_reason`` of a voice held for license review.
+HELD_VOICE_REASON = "Held for license review; the service will not speak or download it."
+
+#: Error codes for the framework's own HTTP errors and a body over the limit.
+_HTTP_ERROR_CODES = {404: "not_found", 405: "method_not_allowed", 413: "request_too_large"}
+
+
+class ApiError(Exception):
+    """An error reply of HTTP API version 1: a status, a stable code and a sentence."""
+
+    def __init__(self, status_code: int, code: str, detail: str, headers: Optional[dict] = None):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.code = code
+        self.detail = detail
+        self.headers = headers
 
 
 class SynthesizeRequest(BaseModel):
-    text: str = Field(..., description="Text to speak.")
+    text: str = Field(
+        ..., max_length=MAX_TEXT_CHARACTERS, description="Text to speak, at most 1,000 characters."
+    )
     voice: Optional[str] = Field(
         None, description="Voice id. Defaults to the server's default voice."
     )
@@ -54,11 +95,10 @@ class SynthesizeRequest(BaseModel):
             "given. Falls back to the default voice if nothing matches."
         ),
     )
-    format: str = Field("wav", description="Output format: 'wav' or 'mp3'.")
-    # A tiny speed (1/speed = length_scale) or long per-sentence silence turns
-    # a short request into minutes of audio and gigabytes of RAM while the
-    # voice lock is held -- an unauthenticated OOM. The bounds keep one request
-    # bounded; they match the engine-side guards in synthesize_wav.
+    # A tiny speed (length_scale = voice.config.length_scale / speed) or long
+    # per-sentence silence turns a short request into minutes of audio and
+    # gigabytes of RAM while the voice lock is held -- an unauthenticated OOM.
+    # The bounds keep one request bounded; the engine has its own, wider guards.
     speed: float = Field(
         1.0, ge=0.5, le=2.0, allow_inf_nan=False,
         description="Speed multiplier (0.5-2.0; 1.0 = normal).",
@@ -69,123 +109,407 @@ class SynthesizeRequest(BaseModel):
     )
 
 
-def create_app(settings: Optional[Settings] = None) -> FastAPI:
+class VoiceDownloadRequest(BaseModel):
+    voice_ids: List[str] = Field(
+        ..., max_length=MAX_DOWNLOAD_VOICE_IDS, description="Catalogue ids to download."
+    )
+
+
+def addon_manifest_path() -> Path:
+    """The add-on's ``addon.json``: beside the environment this interpreter runs in."""
+    return Path(sys.prefix).parent / ADDON_MANIFEST_FILE_NAME
+
+
+def read_addon_version(path: Path) -> Optional[int]:
+    """The ``addon_version`` build number in ``path``, or None when absent or unreadable."""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_bytes())
+    except (OSError, ValueError) as error:
+        logger.warning("Cannot read the add-on manifest %s: %s", path, error)
+        return None
+    addon_version = data.get("addon_version") if isinstance(data, dict) else None
+    is_build_number = isinstance(addon_version, int) and not isinstance(addon_version, bool)
+    if not is_build_number or addon_version < 0:
+        logger.warning("The add-on manifest %s has no integer addon_version.", path)
+        return None
+    return addon_version
+
+
+def _piper_tts_version() -> Optional[str]:
+    try:
+        return importlib.metadata.version("piper-tts")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _validation_detail(error: RequestValidationError) -> str:
+    """One sentence naming each invalid field; never echoes the offending input."""
+    messages = []
+    for item in error.errors():
+        location = ".".join(str(part) for part in item.get("loc", ()) if part != "body")
+        message = item.get("msg", "invalid")
+        if location:
+            message = f"{location}: {message}"
+        messages.append(str(message))
+    return "; ".join(messages) or "The request is not valid."
+
+
+def _error_response(status_code: int, code: str, detail: str, headers=None) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code, content={"code": code, "detail": detail}, headers=headers
+    )
+
+
+def _text_too_long_detail(error: RequestValidationError, text_limit: int) -> Optional[str]:
+    """The ``text_too_long`` sentence when a too-long ``text`` is the only invalid field."""
+    items = error.errors()
+    if len(items) != 1:
+        return None
+    item = items[0]
+    is_too_long = item.get("type") == "string_too_long"
+    is_text = tuple(item.get("loc", ())) == ("body", "text")
+    if not (is_too_long and is_text):
+        return None
+    return f"Text is {len(str(item.get('input', '')))} characters; the limit is {text_limit}."
+
+
+class _RequestBodyLimit:
+    """Refuses a request body over ``limit_in_bytes`` with 413 ``request_too_large``."""
+
+    def __init__(self, app, limit_in_bytes: int):
+        self.app = app
+        self.limit_in_bytes = limit_in_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        detail = f"The request body is larger than {self.limit_in_bytes} bytes."
+        declared_length = Headers(scope=scope).get("content-length", "")
+        is_declared_too_large = (
+            declared_length.isdigit() and int(declared_length) > self.limit_in_bytes
+        )
+        if is_declared_too_large:
+            response = _error_response(413, _HTTP_ERROR_CODES[413], detail)
+            await response(scope, receive, send)
+            return
+        received_bytes = 0
+
+        async def limited_receive():
+            nonlocal received_bytes
+            message = await receive()
+            if message["type"] == "http.request":
+                received_bytes += len(message.get("body", b""))
+                if received_bytes > self.limit_in_bytes:
+                    # FastAPI hands an HTTP exception raised while reading a body to the handlers.
+                    raise StarletteHTTPException(413, detail)
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
+def _install_error_handlers(app: FastAPI, text_limit: int) -> None:
+    @app.exception_handler(ApiError)
+    async def _api_error(request: Request, error: ApiError):
+        return _error_response(error.status_code, error.code, error.detail, error.headers)
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(request: Request, error: RequestValidationError):
+        # The model caps text too; past it the answer stays the contract's 413.
+        text_too_long_detail = _text_too_long_detail(error, text_limit)
+        if text_too_long_detail:
+            return _error_response(413, "text_too_long", text_too_long_detail)
+        # The detail is a plain string, so a non-finite float (NaN/inf, which
+        # allow_inf_nan=False rejects) in the input cannot break the encoding.
+        return _error_response(422, "invalid_request", _validation_detail(error))
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_error(request: Request, error: StarletteHTTPException):
+        # FastAPI answers 400 for a JSON body that is not UTF-8; the contract says 422.
+        if error.status_code == 400:
+            return _error_response(422, "invalid_request", "The request body is not valid JSON.")
+        code = _HTTP_ERROR_CODES.get(error.status_code, "http_error")
+        return _error_response(error.status_code, code, str(error.detail), error.headers)
+
+    @app.exception_handler(Exception)
+    async def _unexpected_error(request: Request, error: Exception):
+        logger.exception("Unexpected fault answering %s", request.url.path)
+        detail = "An unexpected fault occurred in the service."
+        return _error_response(500, "internal_error", detail)
+
+
+def _synthesis_error(error: Exception) -> ApiError:
+    """The v1 error reply for an exception raised while synthesizing."""
+    message = str(error)
+    if isinstance(error, UnknownVoiceError):
+        return ApiError(404, "unknown_voice", message)
+    if isinstance(error, VoiceNotInstalledError):
+        return ApiError(409, "voice_not_installed", message)
+    if isinstance(error, VoiceUnavailableError):
+        return ApiError(409, "voice_unavailable", message)
+    if isinstance(error, WorkerCrashedError):
+        return ApiError(503, "worker_crashed", message)
+    if isinstance(error, WorkerTimeoutError):
+        return ApiError(503, "worker_timeout", message)
+    if isinstance(error, SynthesisUnavailableError):
+        return ApiError(501, "synthesis_unavailable", message)
+    return ApiError(500, "synthesis_failed", message)
+
+
+def create_app(settings: Optional[Settings] = None, engine=None) -> FastAPI:
+    """Build the service; ``engine`` replaces the one ``alerts._build_engine`` would build."""
     settings = settings or load_settings()
+    if settings.extra_manifest:
+        logger.warning(
+            "SYSCON_TTS_EXTRA_MANIFEST (%s) is ignored: the HTTP service offers "
+            "catalogued voices only.", settings.extra_manifest,
+        )
+    if not settings.worker_isolation:
+        logger.warning(
+            "SYSCON_TTS_WORKER_ISOLATION=0 is ignored: the HTTP service always "
+            "synthesizes in the isolated worker."
+        )
+    settings = dataclasses.replace(
+        settings, extra_manifest=None, voice_discovery=False, worker_isolation=True
+    )
     registry = VoiceRegistry.from_settings(settings)
-    engine = TTSEngine(registry, settings.max_loaded_voices, threads=settings.threads)
+    engine = engine or _build_engine(settings, registry)
+    downloads = download.DownloadQueue(settings.voices_dir)
+    addon_version = read_addon_version(addon_manifest_path())
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: FastAPI):
+        # A download killed with an earlier service leaves its partial file behind.
+        tempfiles.sweep_stale(settings.voices_dir)
+        # Hash the Chinese support files and every installed voice once now, so
+        # the first /health and /voices answer from the hash cache rather than
+        # hashing well over a gigabyte inside a caller's short timeout.
+        chinese_problem = chinese_support_problem(registry.chinese_support, settings.data_dir)
+        if chinese_problem:
+            logger.warning("Chinese voices are unavailable: %s", chinese_problem)
+        installed_count = sum(registry.is_installed(profile) for profile in registry.all())
+        logger.info("%d catalogued voices are installed", installed_count)
+        # /health reports whether Piper loads; importing it now keeps that out of the first call.
+        if not piper_available():
+            logger.warning("%s", piper_unavailable_reason())
+        try:
+            yield
+        finally:
+            close_engine = getattr(app.state.engine, "close", None)
+            if close_engine is not None:
+                close_engine()
 
     app = FastAPI(
         title="Syscon TTS",
         version=__version__,
-        description="Offline text-to-speech service with selectable voice profiles.",
+        description="Offline text-to-speech service, HTTP API version 1.",
+        lifespan=lifespan,
     )
     app.state.settings = settings
     app.state.registry = registry
     app.state.engine = engine
+    app.state.downloads = downloads
+    # SYSCON_TTS_MAX_CHARS may lower the contract's ceiling, never raise it.
+    text_limit = min(settings.max_text_chars, MAX_TEXT_CHARACTERS)
+    _install_error_handlers(app, text_limit)
+    app.add_middleware(_RequestBodyLimit, limit_in_bytes=MAX_REQUEST_BODY_BYTES)
     # Synthesis is CPU-bound and each request's memory grows with its text, so
     # a burst of concurrent /synthesize calls can stack gigabytes while they
-    # queue on the engine's per-voice lock. FastAPI runs these sync endpoints in
-    # a threadpool, so without a gate they all enter at once. Admit a bounded
-    # number and shed the rest with 503 instead of letting the box OOM.
-    gate = threading.BoundedSemaphore(max(1, settings.max_concurrent_synthesis))
+    # queue on the engine's lock. FastAPI runs these sync endpoints in a
+    # threadpool, so without a gate they all enter at once. Admit a bounded
+    # number and shed the rest with 503 instead of letting the box OOM. The
+    # worker runs one synthesis at a time, so with it only one is admitted: a
+    # second would wait on its lock instead of getting the promised "busy".
+    admitted_count = max(1, settings.max_concurrent_synthesis)
+    if isinstance(engine, WorkerEngine):
+        admitted_count = 1
+    gate = threading.BoundedSemaphore(admitted_count)
 
-    @app.exception_handler(RequestValidationError)
-    async def _validation_error(request: Request, exc: RequestValidationError):
-        # pydantic echoes the offending input in its error detail. A non-finite
-        # float (NaN/inf, which allow_inf_nan=False rejects) there would make the
-        # default JSON response fail to encode -- turning a clean 422 into a 500.
-        # Sanitize non-finite inputs and drop the context so the 422 renders.
-        safe = []
-        for err in exc.errors():
-            item = dict(err)
-            value = item.get("input")
-            if isinstance(value, float) and not math.isfinite(value):
-                item["input"] = str(value)
-            item.pop("ctx", None)
-            safe.append(item)
-        return JSONResponse(status_code=422, content=jsonable_encoder({"detail": safe}))
+    def unavailable_reason(profile: VoiceProfile, piper_problem, chinese_problem) -> Optional[str]:
+        """Why ``profile`` cannot be spoken on this host, or None."""
+        if profile.requires_license_review:
+            return HELD_VOICE_REASON
+        if piper_problem:
+            return piper_problem
+        if primary_language(profile.language) == "zh":
+            return chinese_problem
+        return None
+
+    def voice_problems():
+        """The host-wide reasons a voice may be unavailable: Piper, then Chinese support."""
+        piper_problem = None if piper_available() else piper_unavailable_reason()
+        chinese_problem = chinese_support_problem(registry.chinese_support, settings.data_dir)
+        return piper_problem, chinese_problem
+
+    def voice_dictionary(profile: VoiceProfile, piper_problem, chinese_problem) -> dict:
+        is_installed = registry.is_installed(profile)
+        download_status, download_error = downloads.status(profile.id, is_installed)
+        return {
+            "id": profile.id,
+            "language": profile.language,
+            "name": profile.name,
+            "license": profile.license,
+            "lineage": profile.lineage,
+            "requires_license_review": profile.requires_license_review,
+            "speaker_id": profile.speaker_id,
+            "review_status": profile.review_status,
+            "is_shown_by_default": profile.is_shown_by_default,
+            "is_language_default": profile.is_language_default,
+            "is_installed": is_installed,
+            "unavailable_reason": unavailable_reason(profile, piper_problem, chinese_problem),
+            "download_status": download_status,
+            "download_error": download_error,
+        }
 
     @app.get("/")
     def info():
         return {
             "service": "Syscon TTS",
             "version": __version__,
+            "api_version": API_VERSION,
             "engine": "piper",
             "default_voice": settings.default_voice,
-            "endpoints": ["/health", "/voices", "/synthesize"],
+            "endpoints": ["/health", "/voices", "/synthesize", "/voices/download"],
         }
 
     @app.get("/health")
     def health():
-        installed = sum(1 for p in registry.all() if registry.is_installed(p))
-        return {
-            "status": "ok",
-            "can_synthesize": piper_available(),
-            "voices_total": len(registry.all()),
-            "voices_installed": installed,
+        piper_problem, chinese_problem = voice_problems()
+        installed = [profile for profile in registry.all() if registry.is_installed(profile)]
+        installed_reasons = {
+            unavailable_reason(profile, piper_problem, chinese_problem) for profile in installed
         }
+        reason = piper_problem
+        is_speakable = None in installed_reasons
+        if reason is None and not is_speakable:
+            reason = (
+                "No voice is installed that the service can speak; install one "
+                "with POST /voices/download or an offline import."
+            )
+            # Every installed voice unavailable for one reason (Chinese support, say): name it.
+            if len(installed_reasons) == 1:
+                reason = installed_reasons.pop()
+        body = {
+            "status": "unavailable" if reason else "ok",
+            "unavailable_reason": reason,
+            "api_version": API_VERSION,
+            "syscon_tts_version": __version__,
+            "piper_tts_version": _piper_tts_version(),
+            "engine_license": ENGINE_LICENSE,
+            "voices_total": len(registry.all()),
+            "voices_installed": len(installed),
+        }
+        if addon_version is not None:
+            body["addon_version"] = addon_version
+        return body
 
     @app.get("/voices")
     def list_voices(language: Optional[str] = None):
         profiles = registry.for_language(language) if language else registry.all()
+        piper_problem, chinese_problem = voice_problems()
         return {
-            "default": settings.default_voice,
-            "defaults_by_language": dict(settings.default_voices),
+            "default_voice": settings.default_voice,
             "voices": [
-                p.to_public_dict(registry.is_installed(p)) for p in profiles
+                voice_dictionary(profile, piper_problem, chinese_problem)
+                for profile in profiles
             ],
         }
 
     @app.post("/synthesize")
-    def synthesize(req: SynthesizeRequest):
-        if len(req.text) > settings.max_text_chars:
-            raise HTTPException(
-                status_code=413,
-                detail=f"Text exceeds max length of {settings.max_text_chars} chars.",
+    def synthesize(request_body: SynthesizeRequest):
+        text = request_body.text
+        if len(text) > text_limit:
+            raise ApiError(
+                413, "text_too_long",
+                f"Text is {len(text)} characters; the limit is {text_limit}.",
             )
-        if not req.text.strip():
-            raise HTTPException(status_code=400, detail="Text must not be empty.")
-        if not gate.acquire(blocking=False):
-            raise HTTPException(
-                status_code=503,
-                detail="The synthesizer is busy; retry shortly.",
-                headers={"Retry-After": "1"},
-            )
-        voice_id = resolve_voice_id(registry, settings, req.voice, req.language)
+        if not text.strip():
+            raise ApiError(400, "empty_text", "Text must not be empty.")
+        voice_id = resolve_voice_id(
+            registry, settings, request_body.voice, request_body.language
+        )
         try:
-            audio, media_type = engine.synthesize(
-                req.text,
-                voice_id,
-                fmt=req.format,
-                speed=req.speed,
-                sentence_silence=req.sentence_silence,
+            profile = registry.get(voice_id)
+        except UnknownVoiceError as error:
+            raise ApiError(404, "unknown_voice", str(error)) from error
+        if profile.requires_license_review:
+            raise ApiError(
+                409, "voice_held",
+                f"Voice '{voice_id}' is held for license review; the service will not speak it.",
             )
-        except UnknownVoiceError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except VoiceNotInstalledError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        except SynthesisUnavailableError as exc:
-            # 501: this host will never be able to serve the request, as
-            # opposed to 503's "try again once the models are installed".
-            raise HTTPException(status_code=501, detail=str(exc)) from exc
-        except SynthesisError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not gate.acquire(blocking=False):
+            raise ApiError(
+                503, "busy", "The synthesizer is busy; retry shortly.", {"Retry-After": "1"}
+            )
+        try:
+            audio = engine.synthesize_wav(
+                text, voice_id, speed=request_body.speed,
+                sentence_silence=request_body.sentence_silence,
+            )
+        except (SynthesisError, VoiceError) as error:
+            raise _synthesis_error(error) from error
         finally:
             gate.release()
 
-        ext = "mp3" if media_type == "audio/mpeg" else "wav"
         return Response(
             content=audio,
-            media_type=media_type,
+            media_type="audio/wav",
             headers={
-                "Content-Disposition": f'attachment; filename="speech.{ext}"',
+                "Content-Disposition": 'attachment; filename="speech.wav"',
                 "X-Voice": voice_id,
             },
         )
 
+    @app.post("/voices/download", status_code=202)
+    def download_voices(request_body: VoiceDownloadRequest):
+        voice_ids = request_body.voice_ids
+        unknown_ids = [voice_id for voice_id in voice_ids if not registry.has(voice_id)]
+        if unknown_ids:
+            raise ApiError(
+                409, "unknown_voice",
+                f"Not in the voice catalogue: {', '.join(unknown_ids)}. Nothing was queued.",
+            )
+        profiles = [registry.get(voice_id) for voice_id in voice_ids]
+        held_ids = [profile.id for profile in profiles if profile.requires_license_review]
+        if held_ids:
+            raise ApiError(
+                409, "voice_held",
+                f"Held for license review: {', '.join(held_ids)}. Nothing was queued.",
+            )
+        missing = [profile for profile in profiles if not registry.is_installed(profile)]
+        pending_profiles = downloads.pending_profiles()
+        pending_ids = {profile.id for profile in pending_profiles}
+        new_profiles = [profile for profile in missing if profile.id not in pending_ids]
+        # A request that queues nothing new needs no space: a download already running has
+        # written part of its file, so counting it again here would refuse a no-op.
+        if new_profiles:
+            try:
+                # Voices an earlier request queued will take their space first.
+                download.check_free_space(
+                    new_profiles, settings.voices_dir, pending_profiles=pending_profiles
+                )
+            except download.InsufficientDiskSpaceError as error:
+                raise ApiError(507, "insufficient_disk_space", str(error)) from error
+        # Reported as queued even if the background thread has already picked
+        # it up, so the reply does not race the download.
+        queued_ids = {profile.id for profile in downloads.submit(missing)}
+        voices = []
+        for profile in profiles:
+            if profile.id in queued_ids:
+                download_status = download.DOWNLOAD_STATUS_QUEUED
+            else:
+                is_installed = registry.is_installed(profile)
+                download_status = downloads.status(profile.id, is_installed)[0]
+            voices.append({"id": profile.id, "download_status": download_status})
+        return {"voices": voices}
+
     return app
 
 
+# Importing this module builds nothing, so a bad manifest path cannot fail the
+# import; ``uvicorn syscon_tts.api:app`` still works, building the app on first access.
 _default_app: Optional[FastAPI] = None
 
 
