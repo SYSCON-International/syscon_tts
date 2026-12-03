@@ -44,12 +44,14 @@ dependencies = [
 
 [project.optional-dependencies]
 # The HTTP service (docs/HTTP_API.md), the only way PlantStar uses syscon-tts.
-server = ["fastapi>=0.111,<1.0", "uvicorn[standard]>=0.30,<1.0"]
+# pydantic 2 is required: the request models use its field constraints.
+server = ["fastapi>=0.111,<1.0", "pydantic>=2,<3", "uvicorn[standard]>=0.30,<1.0"]
 dev = [
     "pytest>=8.2,<9",
     "ruff>=0.6,<1.0",
     "httpx>=0.27,<1.0",
     "fastapi>=0.111,<1.0",
+    "pydantic>=2,<3",
     "uvicorn[standard]>=0.30,<1.0",
 ]
 
