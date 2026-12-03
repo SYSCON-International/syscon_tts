@@ -116,10 +116,11 @@ rename silently breaks every site already using it;
 entry instead, or reuse an id with `catalogue-add --id` only to re-pin the same
 voice.
 
-A site that only wants a voice locally does not need a manifest change at all:
-dropping the `.onnx` + `.onnx.json` pair into the voices directory is enough
-(they are discovered), or it can layer its own file via
-`SYSCON_TTS_EXTRA_MANIFEST`.
+A site that only wants a voice locally in the library or the CLI does not
+need a manifest change at all: dropping the `.onnx` + `.onnx.json` pair into
+the voices directory is enough (they are discovered), or it can layer its own
+file via `SYSCON_TTS_EXTRA_MANIFEST`. The HTTP service ignores both and offers
+catalogued voices only, so a voice PlantStar can use needs a catalogue entry.
 
 If you change the manifest schema itself, update `VoiceProfile` /
 `VoiceRegistry` in `voices.py` and the tests.
@@ -153,7 +154,7 @@ and espeak-ng; see the README, "Engine licensing".
    ```
 
 `release.yml` then runs the full CI matrix against the tagged commit (it calls
-`ci.yml`), checks that the tag equals the `pyproject.toml` version, builds and
+`ci.yml`), checks that the tag equals `__version__` in `_version.py`, builds and
 `twine check`s the sdist and wheel, and publishes to PyPI with **Trusted
 Publishing** (OIDC) through the `pypi` GitHub environment. No API token is
 stored in the repository. PyPI is only ever published from a `v*` tag push;

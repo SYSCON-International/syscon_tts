@@ -119,7 +119,8 @@ body says whether synthesis is possible.
 ## `GET /voices`
 
 Every catalogue voice, in catalogue order. `?language=es-mx` narrows the list to
-one locale, closest match first.
+that language: the locale's own voices first, then the language's other
+locales (es_MX, then es_ES).
 
 ```json
 {

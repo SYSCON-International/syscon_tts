@@ -85,6 +85,14 @@
   inserted between sentences, the model cache is keyed by model file so
   speakers of one model share it, and a model whose file is replaced on disk
   is reloaded.
+- **`SYSCON_TTS_VOICE_DISCOVERY`** (`Settings.voice_discovery`, default on)
+  turns off offering model files no catalogue entry claims; the service always
+  turns it off. `Settings.data_dir` holds `SYSCON_TTS_DATA_DIR`.
+- **New exception types:** `WorkerCrashedError` and `WorkerTimeoutError`
+  (both `SynthesisError`), raised when the synthesis worker dies or is stopped
+  for taking too long, and `VoiceUnavailableError` (a `VoiceError`), raised for
+  a voice that is installed but cannot be used, such as a Chinese voice
+  without its checked support files.
 
 ### Changed
 
