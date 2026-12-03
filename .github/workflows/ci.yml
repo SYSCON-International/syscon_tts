@@ -21,8 +21,10 @@ jobs:
         # Linux is the deployment target, so it carries the supported
         # interpreter range. Windows and macOS are developer machines: piper-tts
         # 1.8.0 publishes wheels for them too, so they install the real engine.
+        # Python 3.9 is end of life and setup-python has no build of it for
+        # Ubuntu 26.04 (ubuntu-latest), so that row stays on 24.04.
         include:
-          - { os: ubuntu-latest, python-version: "3.9" }
+          - { os: ubuntu-24.04, python-version: "3.9" }
           - { os: ubuntu-latest, python-version: "3.10" }
           - { os: ubuntu-latest, python-version: "3.11" }
           - { os: ubuntu-latest, python-version: "3.12" }
