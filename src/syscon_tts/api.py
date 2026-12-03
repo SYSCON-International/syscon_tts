@@ -291,6 +291,9 @@ def create_app(settings: Optional[Settings] = None, engine=None) -> FastAPI:
             logger.warning("Chinese voices are unavailable: %s", chinese_problem)
         installed_count = sum(registry.is_installed(profile) for profile in registry.all())
         logger.info("%d catalogued voices are installed", installed_count)
+        # /health reports whether Piper loads; importing it now keeps that out of the first call.
+        if not piper_available():
+            logger.warning("%s", piper_unavailable_reason())
         try:
             yield
         finally:
