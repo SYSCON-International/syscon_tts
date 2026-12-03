@@ -473,13 +473,19 @@ def create_app(settings: Optional[Settings] = None, engine=None) -> FastAPI:
                 f"Held for license review: {', '.join(held_ids)}. Nothing was queued.",
             )
         missing = [profile for profile in profiles if not registry.is_installed(profile)]
-        try:
-            # Voices an earlier request queued will take their space first.
-            download.check_free_space(
-                missing, settings.voices_dir, pending_profiles=downloads.pending_profiles()
-            )
-        except download.InsufficientDiskSpaceError as error:
-            raise ApiError(507, "insufficient_disk_space", str(error)) from error
+        pending_profiles = downloads.pending_profiles()
+        pending_ids = {profile.id for profile in pending_profiles}
+        new_profiles = [profile for profile in missing if profile.id not in pending_ids]
+        # A request that queues nothing new needs no space: a download already running has
+        # written part of its file, so counting it again here would refuse a no-op.
+        if new_profiles:
+            try:
+                # Voices an earlier request queued will take their space first.
+                download.check_free_space(
+                    new_profiles, settings.voices_dir, pending_profiles=pending_profiles
+                )
+            except download.InsufficientDiskSpaceError as error:
+                raise ApiError(507, "insufficient_disk_space", str(error)) from error
         # Reported as queued even if the background thread has already picked
         # it up, so the reply does not race the download.
         queued_ids = {profile.id for profile in downloads.submit(missing)}

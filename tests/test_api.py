@@ -841,6 +841,52 @@ def test_a_download_request_counts_the_voices_already_queued(
     assert "to download second:" in second.json()["detail"]
 
 
+def test_a_download_request_that_queues_nothing_new_is_not_refused_for_space(
+    tmp_path, engine, no_addon, monkeypatch
+):
+    # The running download has already written part of its file, so the space it still needs is
+    # less than its size; a request adding nothing to the queue must not count it again.
+    megabyte = 1024 * 1024
+    free_space = {"bytes": download_mod.FREE_SPACE_RESERVE_BYTES + 100 * megabyte}
+    disk_usage_type = collections.namedtuple("DiskUsage", "total used free")
+    monkeypatch.setattr(
+        download_mod.shutil, "disk_usage",
+        lambda path: disk_usage_type(10**12, 0, free_space["bytes"]),
+    )
+    download_started = threading.Event()
+    release = threading.Event()
+
+    def blocked_download_voice(profile, voices_dir, force=False, on_progress=None):
+        download_started.set()
+        release.wait(5)
+        return []
+
+    monkeypatch.setattr(download_mod, "download_voice", blocked_download_voice)
+    voice = {
+        "id": "first", "name": "first", "language": "en_US", "license": "CC0",
+        "model": "first.onnx", "config": "first.onnx.json",
+        "model_url": "https://x/first.onnx", "config_url": "https://x/first.onnx.json",
+        "model_sha256": "a" * 64, "config_sha256": "b" * 64,
+        "model_size_bytes": 60 * megabyte, "config_size_bytes": 5000,
+    }
+    manifest = tmp_path / "sized_voices.json"
+    manifest.write_text(json.dumps({"voices": [voice]}), encoding="utf-8")
+    settings = _settings(tmp_path, voices_manifest=manifest, default_voice="first")
+    with TestClient(create_app(settings, engine=engine)) as client:
+        first = client.post("/voices/download", json={"voice_ids": ["first"]})
+        assert download_started.wait(5), "the queued download never started"
+        free_space["bytes"] = download_mod.FREE_SPACE_RESERVE_BYTES + 50 * megabyte
+        again = client.post("/voices/download", json={"voice_ids": ["first"]})
+        empty = client.post("/voices/download", json={"voice_ids": []})
+        release.set()
+        assert client.app.state.downloads.wait_until_idle(5)
+
+    assert first.status_code == 202
+    assert again.status_code == 202
+    assert empty.status_code == 202
+    assert empty.json() == {"voices": []}
+
+
 def test_download_refuses_when_disk_space_would_run_low(client, fake_downloads, monkeypatch):
     def too_full(profiles, voices_dir, **options):
         raise download_mod.InsufficientDiskSpaceError("Not enough disk space to download x.")
