@@ -413,6 +413,18 @@ def test_a_long_text_with_another_invalid_field_is_422(client):
     assert _error(response) == "invalid_request"
 
 
+def test_a_body_that_is_not_utf8_is_an_invalid_request(client, engine):
+    # FastAPI's own answer is a 400 the contract does not list.
+    response = client.post(
+        "/synthesize", content=b'{"text": "\xff"}', headers={"Content-Type": "application/json"}
+    )
+
+    assert response.status_code == 422
+    assert _error(response) == "invalid_request"
+    assert response.json()["detail"] == "The request body is not valid JSON."
+    assert engine.calls == []
+
+
 def test_download_refuses_more_voice_ids_than_the_cap(client, fake_downloads):
     response = client.post("/voices/download", json={"voice_ids": ["es_es_davefx"] * 1001})
     assert response.status_code == 422

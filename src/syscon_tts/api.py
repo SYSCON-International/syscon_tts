@@ -227,6 +227,9 @@ def _install_error_handlers(app: FastAPI, text_limit: int) -> None:
 
     @app.exception_handler(StarletteHTTPException)
     async def _http_error(request: Request, error: StarletteHTTPException):
+        # FastAPI answers 400 for a JSON body that is not UTF-8; the contract says 422.
+        if error.status_code == 400:
+            return _error_response(422, "invalid_request", "The request body is not valid JSON.")
         code = _HTTP_ERROR_CODES.get(error.status_code, "http_error")
         return _error_response(error.status_code, code, str(error.detail), error.headers)
 
