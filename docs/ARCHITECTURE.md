@@ -7,7 +7,7 @@ Architecture, components, design decisions, operations and interface reference.
   [README.md](../README.md); for running the service see
   [DEPLOY.md](../DEPLOY.md); the HTTP contract is [HTTP_API.md](HTTP_API.md);
   adding voices is [ADDING_VOICES.md](ADDING_VOICES.md).
-- **Version:** 1.0.0
+- **Version:** 1.1.0
 
 ---
 

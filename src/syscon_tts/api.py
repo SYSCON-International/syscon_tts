@@ -13,7 +13,7 @@ import logging
 import sys
 import threading
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -120,21 +120,38 @@ def addon_manifest_path() -> Path:
     return Path(sys.prefix).parent / ADDON_MANIFEST_FILE_NAME
 
 
-def read_addon_version(path: Path) -> Optional[int]:
-    """The ``addon_version`` build number in ``path``, or None when absent or unreadable."""
+def _is_whole_number(value) -> bool:
+    """Whether a JSON value is an integer of 0 or more; ``true`` and ``1.0`` are not."""
+    is_integer = isinstance(value, int) and not isinstance(value, bool)
+    return is_integer and value >= 0
+
+
+def read_addon_version(path: Path) -> Tuple[Optional[int], Optional[int]]:
+    """The add-on version ``1.n`` in ``path`` as ``(addon_version, addon_minor_version)``.
+
+    Each is None when absent or unreadable; the minor is None whenever ``addon_version`` is.
+    """
     if not path.is_file():
-        return None
+        return None, None
     try:
         data = json.loads(path.read_bytes())
     except (OSError, ValueError) as error:
         logger.warning("Cannot read the add-on manifest %s: %s", path, error)
-        return None
+        return None, None
     addon_version = data.get("addon_version") if isinstance(data, dict) else None
-    is_build_number = isinstance(addon_version, int) and not isinstance(addon_version, bool)
-    if not is_build_number or addon_version < 0:
+    if not _is_whole_number(addon_version):
         logger.warning("The add-on manifest %s has no integer addon_version.", path)
-        return None
-    return addon_version
+        return None, None
+    # Every add-on built before the 1.n numbering has no minor, and is 1.0.
+    if "addon_minor_version" not in data:
+        return addon_version, None
+    addon_minor_version = data["addon_minor_version"]
+    if not _is_whole_number(addon_minor_version):
+        logger.warning(
+            "The add-on manifest %s has an addon_minor_version that is not a whole number.", path
+        )
+        return addon_version, None
+    return addon_version, addon_minor_version
 
 
 def _piper_tts_version() -> Optional[str]:
@@ -277,7 +294,7 @@ def create_app(settings: Optional[Settings] = None, engine=None) -> FastAPI:
     registry = VoiceRegistry.from_settings(settings)
     engine = engine or _build_engine(settings, registry)
     downloads = download.DownloadQueue(settings.voices_dir)
-    addon_version = read_addon_version(addon_manifest_path())
+    addon_version, addon_minor_version = read_addon_version(addon_manifest_path())
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -403,6 +420,8 @@ def create_app(settings: Optional[Settings] = None, engine=None) -> FastAPI:
         }
         if addon_version is not None:
             body["addon_version"] = addon_version
+        if addon_minor_version is not None:
+            body["addon_minor_version"] = addon_minor_version
         return body
 
     @app.get("/voices")

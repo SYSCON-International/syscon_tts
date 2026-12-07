@@ -354,7 +354,7 @@ is its contract, with every field, error code and which errors are retryable.
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/health` | Whether synthesis is possible, versions, and the add-on build number |
+| GET | `/health` | Whether synthesis is possible, versions, and the add-on version (`1.n`) |
 | GET | `/voices` | Every catalogued voice, with install and download state (`?language=es-mx`) |
 | POST | `/synthesize` | Render text (at most 1,000 characters) to WAV |
 | POST | `/voices/download` | Start downloading voices in the background (202) |

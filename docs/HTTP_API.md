@@ -95,8 +95,9 @@ body says whether synthesis is possible.
   "status": "ok",
   "unavailable_reason": null,
   "api_version": 1,
-  "addon_version": 3,
-  "syscon_tts_version": "1.0.0",
+  "addon_version": 1,
+  "addon_minor_version": 2,
+  "syscon_tts_version": "1.1.0",
   "piper_tts_version": "1.8.0",
   "engine_license": "GPL-3.0-or-later",
   "voices_total": 60,
@@ -109,7 +110,8 @@ body says whether synthesis is possible.
 | `status` | `"ok"` or `"unavailable"` | `"ok"` only when synthesis is possible: Piper and its compiled espeak-ng load, and at least one installed voice is neither held for license review nor unavailable |
 | `unavailable_reason` | string or null | why `status` is `"unavailable"`; null when it is `"ok"`. When every installed voice is unavailable for the same reason (Chinese support missing, say), that reason |
 | `api_version` | integer | `1`. Kept for diagnosis; a caller checks the add-on version, not this |
-| `addon_version` | integer | the PlantStar TTS add-on's build number, read from the `addon.json` beside the service's own environment (the parent of the running interpreter's `sys.prefix`). **The key is absent** when syscon-tts was installed with pip rather than from the add-on, or when that `addon.json` cannot be read |
+| `addon_version` | integer | the first number of the PlantStar TTS add-on's version `1.n`, read from the `addon.json` beside the service's own environment (the parent of the running interpreter's `sys.prefix`). **The key is absent** when syscon-tts was installed with pip rather than from the add-on, or when that `addon.json` cannot be read or its `addon_version` is not a whole number of 0 or more |
+| `addon_minor_version` | integer | the second number, `n`, of the add-on's version `1.n`, 0 or more, read from the same `addon.json`. **The key is absent** whenever `addon_version` is, when `addon.json` has none (every add-on built before the `1.n` numbering), and when it is not a whole number of 0 or more (logged as a warning). syscon-tts 1.0.0 never reports it. A caller that finds `addon_version` without this key reads the second number as 0, so `1.0` |
 | `syscon_tts_version` | string | the installed syscon-tts version |
 | `piper_tts_version` | string or null | the installed piper-tts version; null when it is not installed |
 | `engine_license` | string | `"GPL-3.0-or-later"` |

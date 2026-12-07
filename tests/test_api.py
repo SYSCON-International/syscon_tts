@@ -171,6 +171,7 @@ def test_health_reports_the_addon_version_from_addon_json(tmp_path, engine, monk
 def test_health_has_no_addon_version_without_addon_json(client):
     body = client.get("/health").json()
     assert "addon_version" not in body
+    assert "addon_minor_version" not in body
     assert body["api_version"] == 1
 
 
@@ -183,6 +184,61 @@ def test_unreadable_addon_json_reports_no_addon_version(tmp_path, engine, monkey
     monkeypatch.setattr(api_mod, "addon_manifest_path", lambda: addon_json)
     with TestClient(create_app(_settings(tmp_path), engine=engine)) as client:
         assert "addon_version" not in client.get("/health").json()
+
+
+def _health_with_addon_json(tmp_path, engine, monkeypatch, content):
+    """The ``/health`` body of a service whose ``addon.json`` holds ``content``."""
+    addon_json = tmp_path / "addon.json"
+    addon_json.write_text(content, encoding="utf-8")
+    monkeypatch.setattr(api_mod, "addon_manifest_path", lambda: addon_json)
+    with TestClient(create_app(_settings(tmp_path), engine=engine)) as client:
+        return client.get("/health").json()
+
+
+@pytest.mark.parametrize("minor", [0, 2, 10])
+def test_health_reports_the_addon_minor_version_from_addon_json(
+    tmp_path, engine, monkeypatch, minor
+):
+    content = f'{{\n"addon_version": 1,\n"addon_minor_version": {minor},\n"api_version": 1\n}}\n'
+    body = _health_with_addon_json(tmp_path, engine, monkeypatch, content)
+    assert body["addon_version"] == 1
+    assert body["addon_minor_version"] == minor
+
+
+def test_health_has_no_addon_minor_version_when_addon_json_has_none(
+    tmp_path, engine, monkeypatch, caplog
+):
+    # Every add-on built before the 1.n numbering; a caller reads it as 1.0.
+    content = '{\n"addon_version": 1,\n"api_version": 1\n}\n'
+    with caplog.at_level(logging.WARNING, logger="syscon_tts.api"):
+        body = _health_with_addon_json(tmp_path, engine, monkeypatch, content)
+    assert body["addon_version"] == 1
+    assert "addon_minor_version" not in body
+    assert "add-on manifest" not in caplog.text
+
+
+@pytest.mark.parametrize("minor", ['"2"', "true", "-1", "1.5", "null"])
+def test_a_malformed_addon_minor_version_is_left_out_with_a_warning(
+    tmp_path, engine, monkeypatch, caplog, minor
+):
+    content = f'{{\n"addon_version": 1,\n"addon_minor_version": {minor},\n"api_version": 1\n}}\n'
+    with caplog.at_level(logging.WARNING, logger="syscon_tts.api"):
+        body = _health_with_addon_json(tmp_path, engine, monkeypatch, content)
+    assert body["addon_version"] == 1
+    assert "addon_minor_version" not in body
+    assert "addon_minor_version" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "content",
+    ['{"addon_version": "1", "addon_minor_version": 2}', '{"addon_minor_version": 2}'],
+)
+def test_no_addon_minor_version_without_a_readable_addon_version(
+    tmp_path, engine, monkeypatch, content
+):
+    body = _health_with_addon_json(tmp_path, engine, monkeypatch, content)
+    assert "addon_version" not in body
+    assert "addon_minor_version" not in body
 
 
 def test_addon_json_is_looked_for_beside_the_running_environment(monkeypatch, tmp_path):
