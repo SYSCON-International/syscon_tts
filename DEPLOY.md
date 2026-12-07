@@ -21,7 +21,7 @@ running the service by hand, as a development server does.
 | Its Python environment | `/opt/plantstar-tts/venv`, with syscon-tts, piper-tts 1.8.0 and Piper's `zh` extra |
 | Voices | `/opt/plantstar-tts/voices`, owned by the `syscon-tts` account: the only directory the service writes |
 | Chinese support files | `/opt/plantstar-tts/data` (`g2pW/` and `huggingface/`), read-only to the service (section 4) |
-| Add-on build number | `/opt/plantstar-tts/addon.json`; `GET /health` reports it as `addon_version` |
+| Add-on version (1.n) | `/opt/plantstar-tts/addon.json`; `GET /health` reports the 1 as `addon_version` and the n as `addon_minor_version` (absent for 1.0 add-ons built before the 1.n numbering) |
 | The unit | `plantstar-tts.service`, shipped in the PlantStar package |
 | Its environment | `/etc/default/plantstar-tts`, also read by the root helpers below |
 
@@ -63,7 +63,7 @@ For a development server, or any host without the add-on.
 
 ```bash
 python3.11 -m venv /opt/syscon-tts/venv
-/opt/syscon-tts/venv/bin/pip install 'syscon-tts[server]==1.0.0'
+/opt/syscon-tts/venv/bin/pip install 'syscon-tts[server]==1.1.0'
 # For Chinese voices, Piper's zh extra too (section 4):
 /opt/syscon-tts/venv/bin/pip install 'piper-tts[zh]==1.8.0'
 
@@ -97,8 +97,9 @@ export SYSCON_TTS_VOICES_DIR=/var/lib/syscon-tts/voices
   ```
 
 - **A PlantStar development server** calls the service like an APU does. A
-  pip install reports no `addon_version` in `/health`, and a development
-  server accepts the service on `api_version` alone.
+  pip install reports no `addon_version` or `addon_minor_version` in
+  `/health`, and a development server accepts the service on `api_version`
+  alone.
 
 ---
 

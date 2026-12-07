@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.0
+
+### Added
+
+- **`GET /health` reports `addon_minor_version`**, the second number of the
+  PlantStar TTS add-on's version `1.n`, read from the add-on's `addon.json`;
+  `addon_version` is the first number. The key is absent whenever
+  `addon_version` is, and when `addon.json` has no `addon_minor_version` (every
+  add-on built before the `1.n` numbering, which a caller reads as `1.0`). A
+  value that is not a whole number of 0 or more is left out, with a warning in
+  the log. HTTP API version stays 1: the field is added, nothing else changed.
+
 ## 1.0.0
 
 ### Integrators must act
